@@ -485,6 +485,71 @@ describe("launch_worker's config_dir", () => {
     expect(again.includes('Licence:')).toBe(false)
   })
 
+  test('a take-over: a session no entry has is refused without config_dir, without its transcript for that dir under that licence, and while a live claude holds it; then it is registered as a new entry and resumed under the name given, which later resumes keep', { options: PICK_OPTIONS }, async ($, on) => {
+    const SID_OWN = '50000000-aaaa-4bbb-8ccc-000000000005'
+    const world = mockWorld(on)
+    seedLaunch(world)
+    world.launch.sid = SID_OWN
+    await startOrch($)
+    const take = { resume_sid: SID_OWN, dir: '/w/work', model: 'haiku', effort: 'low', title: 'own session', prompt: 'Continue the work.' }
+    const before = world.files.get(REGISTRY)
+    expect(await answerOf($, 'launch_worker', take)).toBe(`session-control: no registry entry for ${SID_OWN}`)
+    const noTranscript = `session-control: refused: no transcript of ${SID_OWN} for /w/work under ${CLAUDE}/second: a session is taken over from the folder and the licence that created it`
+    expect(await answerOf($, 'launch_worker', { ...take, config_dir: 'second' })).toBe(noTranscript)
+    // A transcript of another folder, or under another licence, is not the one --resume reads from that dir.
+    world.files.set(`${CLAUDE}/second/projects/-w-elsewhere/${SID_OWN}.jsonl`, '{}\n')
+    world.files.set(`${CLAUDE}/projects/-w-work/${SID_OWN}.jsonl`, '{}\n')
+    expect(await answerOf($, 'launch_worker', { ...take, config_dir: 'second' })).toBe(noTranscript)
+    world.files.set(`${CLAUDE}/second/projects/-w-work/${SID_OWN}.jsonl`, '{}\n')
+    // A live claude holds it: by its sessions file, then by its command line.
+    world.table.procs.set(5200, { ppid: 1, start: '9000', state: 'S', comm: 'claude', claude: { cwd: '/w/work', configDir: '', cmdline: 'claude' } })
+    world.files.set(`${CLAUDE}/second/sessions/5200.json`, JSON.stringify({ sessionId: SID_OWN, procStart: '9000' }))
+    const held = `session-control: refused: pid 5200 holds session ${SID_OWN}: a session is taken over only once no process has it`
+    expect(await answerOf($, 'launch_worker', { ...take, config_dir: 'second' })).toBe(held)
+    world.files.delete(`${CLAUDE}/second/sessions/5200.json`)
+    world.table.procs.set(5200, { ppid: 1, start: '9000', state: 'S', comm: 'claude', claude: { cwd: '/w/work', configDir: '', cmdline: `claude --resume ${SID_OWN}` } })
+    expect(await answerOf($, 'launch_worker', { ...take, config_dir: 'second' })).toBe(held)
+    // Nothing ran and nothing was registered so far.
+    expect(launchCommands(world)).toEqual([])
+    expect(world.files.get(REGISTRY)).toBe(before)
+    world.table.procs.delete(5200)
+    const text = await answerOf($, 'launch_worker', { ...take, config_dir: 'second', session_name: 'work' })
+    expect(text).toContain(`session ${SID_OWN}, config_dir ${CLAUDE}/second, registered.`)
+    expect(text).toContain(' Taken over: the session had no registry entry.')
+    expect(launchCommands(world)[0]).toContain(`CLAUDE_CONFIG_DIR='${CLAUDE}/second' `)
+    expect(launchCommands(world)[0]).toContain(`--resume '${SID_OWN}' -n 'work' `)
+    expect(pickerRuns(world)).toEqual([])
+    const entries = registry(world).filter(one => one.session_id === SID_OWN)
+    expect(entries.length).toBe(1)
+    expect(entries[0]).toMatchObject({ title: 'own session', pid: 7001, name: 'work', config_dir: `${CLAUDE}/second`, cwd: '/w/work', model: 'haiku', effort: 'low' })
+    // It is an entry now: a later resume is an ordinary one, under the entry's licence and name.
+    world.table.procs.delete(7001)
+    const again = await answerOf($, 'launch_worker', { resume_sid: SID_OWN, prompt: 'Continue once more.' })
+    expect(again).toContain(`session ${SID_OWN}, config_dir ${CLAUDE}/second, registered.`)
+    expect(again.includes('Taken over')).toBe(false)
+    expect(launchCommands(world)[1]).toContain(`--resume '${SID_OWN}' -n 'work' `)
+    expect(registry(world).filter(one => one.session_id === SID_OWN).length).toBe(1)
+  })
+
+  test('a session_name names a fresh launch; the name of another entry and a name that is not one are refused before anything runs', { options: PICK_OPTIONS }, async ($, on) => {
+    const world = mockWorld(on)
+    seedLaunch(world)
+    await startOrch($)
+    const text = await answerOf($, 'launch_worker', { ...LAUNCH, session_name: 'app-backend' })
+    expect(text).toContain('registered. Name: app-backend;')
+    expect(launchCommands(world)[0]).toContain(" -n 'app-backend' ")
+    const sid = String(registry(world).at(-1)?.session_id)
+    expect(registry(world).at(-1)?.name).toBe('app-backend')
+    world.table.procs.delete(7001)
+    expect(await answerOf($, 'launch_worker', { ...LAUNCH, title: 'second', session_name: 'app-backend' })).toBe(
+      `session-control: refused: session_name app-backend is the name of session ${sid}: resume that session (resume_sid) or give another name`,
+    )
+    expect(await answerOf($, 'launch_worker', { ...LAUNCH, title: 'third', session_name: 'two words' })).toBe(
+      'session-control: refused: session_name takes letters, digits, dots, dashes and underscores, starts with a letter or a digit and has at most 64 characters',
+    )
+    expect(launchCommands(world).length).toBe(1)
+  })
+
   test('the debug trace names the config_dir given and the refusal, never anything of a licence file', { options: { ...PICK_OPTIONS, debug: true } }, async ($, on) => {
     const world = mockWorld(on)
     seedLaunch(world)

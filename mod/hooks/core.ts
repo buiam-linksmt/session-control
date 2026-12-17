@@ -1107,6 +1107,8 @@ export type LaunchInput = Partial<LaunchArgs> & {
   rules?: boolean
   /** A discovered licence (licences.ts) the launch runs under instead of the picker's choice: its config_dir or name. */
   config_dir?: string
+  /** The session's name (SESSION_NAME), passed with `-n` in place of a generated worker name and kept across resumes. */
+  session_name?: string
 }
 
 export type LaunchFacts = {
@@ -1119,6 +1121,13 @@ export type LaunchFacts = {
   pick?: { exitCode: number; stdout: string; stderr?: string }
   /** For a resume: whether `<config_dir>/projects/<any>/<sid>.jsonl` exists. */
   transcriptExists?: boolean
+  /**
+   * For a resume of a session no entry has (a take-over, TakeOverFacts): undefined when no config_dir was given, which
+   * refuses it as an unknown id.
+   */
+  takeOver?: TakeOverFacts
+  /** The session_name given; undefined when none was. */
+  sessionName?: string
   /** Whether the prompt file exists and is non-empty; `false` refuses the launch. */
   promptFileOk?: boolean
   /** `test -d` on args.dir; undefined when not checked. */
@@ -1133,8 +1142,16 @@ export type LaunchFacts = {
   promptLead?: string
 }
 
+/**
+ * What a take-over rests on: the discovered licence given as config_dir, whether the transcript `--resume` reads from
+ * the launch's dir exists under it (transcriptPath), and the pid of a live claude process that holds the session
+ * (sessionHolderPid), when there is one.
+ */
+export type TakeOverFacts = { configDir: string; transcriptExists: boolean; holderPid?: number }
+
+/** `isTakeOver`: the resume is of a session no entry has, so its entry is appended, never merged (registerMode). */
 export type LaunchVerdict =
-  | { ok: true; configDir: string; resumeSid?: string }
+  | { ok: true; configDir: string; resumeSid?: string; isTakeOver?: true }
   | { ok: false; reason: string }
 
 /**
@@ -1154,7 +1171,12 @@ export const LAUNCH_SCHEMA = {
     effort: { type: 'string', enum: [...EFFORTS], description: 'CLAUDE_CODE_EFFORT_LEVEL for the worker. A resume without it takes the entry\'s effort.' },
     title: { type: 'string', minLength: 1, maxLength: 120, description: 'Registry title of the worker. A resume without it takes the entry\'s title.' },
     need: { type: 'integer', minimum: 1, maximum: 100, description: 'Licence headroom percent to pass to the licence picker command, when one is configured (default 40).' },
-    resume_sid: { type: 'string', pattern: '^[0-9a-f-]{36}$', description: 'Session id to resume; it runs under the config dir that created it.' },
+    resume_sid: {
+      type: 'string',
+      pattern: '^[0-9a-f-]{36}$',
+      description:
+        'Session id to resume; it runs under the config dir that created it. A session no registry entry has (one this mod did not start) is taken over when config_dir names the licence that created it and dir, model, effort and title are given: its transcript must be there for that dir and no live process may hold it; it is then registered and resumed.',
+    },
     timeout_minutes: { type: 'integer', minimum: 5, maximum: 600, description: 'Background time limit of the worker in minutes (default 180).' },
     prompt: {
       type: 'string',
@@ -1176,7 +1198,14 @@ export const LAUNCH_SCHEMA = {
       minLength: 1,
       maxLength: 4096,
       description:
-        'A discovered licence (list_licences), by its config_dir or name: a fresh launch runs under it and the licence picker is not run (no refusal for licence room; a warning when a probe of the last 60 s showed it over 90%). Refused when it is not a discovered licence. A resume runs under its entry\'s own config_dir: another one is refused. Absent: the picker when one is configured, else the default directory.',
+        'A discovered licence (list_licences), by its config_dir or name: a fresh launch runs under it and the licence picker is not run (no refusal for licence room; a warning when a probe of the last 60 s showed it over 90%). Refused when it is not a discovered licence. A resume runs under its entry\'s own config_dir: another one is refused; a take-over (resume_sid of a session no entry has) needs it. Absent: the picker when one is configured, else the default directory.',
+    },
+    session_name: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 64,
+      description:
+        'The name of the session (letters, digits, dots, dashes and underscores, starting with a letter or a digit), passed with -n and kept across resumes: for a session reused across units of work, the name of its folder. Refused when another entry holds it. Absent: a fresh launch gets a generated worker name and a resume keeps its entry\'s name.',
     },
   },
 } as const
@@ -1257,7 +1286,7 @@ export function filledFields(input: LaunchInput, filled: LaunchInput): string[] 
 
 /** The launch's arguments once the prompt file is known: a field still missing is empty, which checkLaunch refuses. */
 export function launchArgsOf(input: LaunchInput, promptFile: string): LaunchArgs {
-  const { prompt: _prompt, section: _section, rules: _rules, config_dir: _configDir, ...rest } = input
+  const { prompt: _prompt, section: _section, rules: _rules, config_dir: _configDir, session_name: _sessionName, ...rest } = input
   return { ...rest, dir: input.dir ?? '', prompt_file: promptFile, model: input.model ?? '', effort: input.effort ?? '', title: input.title ?? '' }
 }
 
@@ -1315,9 +1344,28 @@ export function checkLaunch(args: LaunchArgs, ctx: LaunchFacts): LaunchVerdict {
   if (isSame(args.dir, ctx.orchestratorDir)) return { ok: false, reason: 'refused: cwd is the orchestrator dir' }
   if (isSame(args.dir, ctx.home)) return { ok: false, reason: 'refused: cwd is $HOME' }
 
+  if (ctx.sessionName !== undefined) {
+    if (!SESSION_NAME.test(ctx.sessionName)) {
+      return { ok: false, reason: 'refused: session_name takes letters, digits, dots, dashes and underscores, starts with a letter or a digit and has at most 64 characters' }
+    }
+    const holder = ctx.entries.find(one => one.name === ctx.sessionName && one.session_id !== args.resume_sid)
+    if (holder !== undefined) {
+      return { ok: false, reason: `refused: session_name ${ctx.sessionName} is the name of session ${String(holder.session_id)}: resume that session (resume_sid) or give another name` }
+    }
+  }
+
   if (args.resume_sid !== undefined) {
     const entry = ctx.entries.find(one => one.session_id === args.resume_sid)
-    if (entry === undefined) return { ok: false, reason: `no registry entry for ${args.resume_sid}` }
+    if (entry === undefined) {
+      // A take-over: a session this mod did not start, under the licence given, resumed from the dir given.
+      const takeOver = ctx.takeOver
+      if (takeOver === undefined) return { ok: false, reason: `no registry entry for ${args.resume_sid}` }
+      if (!takeOver.transcriptExists) {
+        return { ok: false, reason: `refused: no transcript of ${args.resume_sid} for ${args.dir} under ${takeOver.configDir}: a session is taken over from the folder and the licence that created it` }
+      }
+      if (takeOver.holderPid !== undefined) return { ok: false, reason: `refused: pid ${takeOver.holderPid} holds session ${args.resume_sid}: a session is taken over only once no process has it` }
+      return { ok: true, configDir: takeOver.configDir, resumeSid: args.resume_sid, isTakeOver: true }
+    }
     if (typeof entry.config_dir !== 'string' || entry.config_dir === '') {
       return { ok: false, reason: 'entry has no config_dir: a resume cannot pick a licence' }
     }
@@ -1367,6 +1415,29 @@ export const WORKER_SETTINGS = '{"crossSessionInbound":"accept"}'
 export const WORKER_NAME = /^w-[a-z0-9]+(-[a-z0-9]+)*$/
 
 /**
+ * A session name a launch is given (session_name) or an entry keeps: letters, digits, dots, dashes and underscores,
+ * the first a letter or a digit, at most 64 characters. Every generated name (WORKER_NAME, at most 64) is one.
+ */
+export const SESSION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+/**
+ * How a launch's entry is written: merged over the entry of the session it resumes, or appended, which a fresh launch
+ * and a take-over (a resume of a session no entry has) both are.
+ */
+export function registerMode(verdict: { resumeSid?: string; isTakeOver?: boolean }): 'new' | 'resume' {
+  return verdict.resumeSid !== undefined && verdict.resumeSid !== '' && verdict.isTakeOver !== true ? 'resume' : 'new'
+}
+
+/**
+ * The pid of a live claude process that holds a session: its command line names the session id (`--resume <id>`), or
+ * the sessions file read for it does (`sidOfPid`: the session id of `<config dir>/sessions/<pid>.json`). Undefined
+ * when none does.
+ */
+export function sessionHolderPid(claude: readonly ProcFact[], sidOfPid: ReadonlyMap<number, string>, sessionId: string): number | undefined {
+  return claude.find(one => one.cmdline.includes(sessionId) || sidOfPid.get(one.pid) === sessionId)?.pid
+}
+
+/**
  * The name a launch generates, whole: `w-`, a slug (lower-case letters, digits and dashes, maybe empty), the launch time
  * as twelve digits (yyMMddHHmmss) and the `-2`, `-3` ... suffix a taken name gets. Without the twelve-digit stamp a
  * name is not one the mod generated.
@@ -1393,13 +1464,14 @@ export function workerName(title: string, nowMs: number, taken: ReadonlySet<stri
 }
 
 /**
- * The name a launch passes with `-n`. A resume keeps the entry's own name when it has a valid one, so the session
- * answers to the same name across resumes (its earlier process is dead: checkLaunch refuses a live one); an entry
- * without one (launched before names existed) gets a fresh unique name, as a fresh launch does.
+ * The name a launch passes with `-n`. A resume keeps the entry's own name when it has a valid one (SESSION_NAME: a
+ * generated worker name, or the name a launch gave with session_name), so the session answers to the same name across
+ * resumes (its earlier process is dead: checkLaunch refuses a live one); an entry without one (launched before names
+ * existed) gets a fresh unique name, as a fresh launch does.
  */
 export function launchName(title: string, nowMs: number, entries: readonly SessionEntry[], resumeSid?: string, issued: ReadonlySet<string> = new Set()): string {
   const own = resumeSid === undefined ? undefined : entries.find(one => one.session_id === resumeSid)?.name
-  if (typeof own === 'string' && WORKER_NAME.test(own) && own.length <= 64) return own
+  if (typeof own === 'string' && SESSION_NAME.test(own)) return own
   const taken = new Set(issued)
   for (const one of entries) if (typeof one.name === 'string') taken.add(one.name)
   return workerName(title, nowMs, taken)

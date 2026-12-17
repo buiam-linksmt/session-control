@@ -215,6 +215,9 @@ import {
   rowStatus,
   slugify,
   launchName,
+  SESSION_NAME,
+  registerMode,
+  sessionHolderPid,
   sessionFileFacts,
   setInbox,
   resumeGone,
@@ -239,7 +242,7 @@ import {
   usageWarning,
 } from './licences'
 import type { Licence, LicenceScan, UsageRow, UsageSeen } from './licences'
-import type { AnimationSchedule, BoxWindow, ChipLook, ComposedPrompt, DesktopAnimation, DesktopButtons, DesktopFont, DesktopIcons, FontLook, DesktopPaneScroll, DesktopPreview, DesktopStyle, ExpandableId, PanelIcon, RetireVerdict, LaunchArgs, LaunchInput, PresentedPoint, ProcFact, ProcFacts, RegistryEdit, RunFigures, SectionBox, SectionId, TempPlaces, Workspace } from './core'
+import type { AnimationSchedule, BoxWindow, ChipLook, ComposedPrompt, DesktopAnimation, DesktopButtons, DesktopFont, DesktopIcons, FontLook, DesktopPaneScroll, DesktopPreview, DesktopStyle, ExpandableId, PanelIcon, RetireVerdict, LaunchArgs, LaunchInput, PresentedPoint, ProcFact, ProcFacts, RegistryEdit, RunFigures, SectionBox, SectionId, TakeOverFacts, TempPlaces, Workspace } from './core'
 
 const PLUGIN = 'session-control'
 const PANE = 'session-control'
@@ -474,7 +477,7 @@ const LATE_LAUNCH_SEC = 600
  */
 type LateLaunch = {
   args: LaunchArgs
-  verdict: { configDir: string; resumeSid?: string; isConfigInherited?: boolean }
+  verdict: { configDir: string; resumeSid?: string; isConfigInherited?: boolean; isTakeOver?: boolean }
   want: WorkerWant
   known: ReadonlySet<number>
   launchedAt: number
@@ -1213,6 +1216,24 @@ async function deliver($: EngineInterface, notices: readonly Notice[], toasts: T
 }
 
 /**
+ * The pid of a live claude process that holds a session (sessionHolderPid): each one's sessions file is read under the
+ * licence given and under its own config dir (the default one when it has none).
+ */
+async function sessionHolder($: EngineInterface, claude: readonly ProcFact[], configDir: string, sessionId: string): Promise<number | undefined> {
+  const machine = await hostOf($)
+  const defaultDir = machine.defaultConfigDir(await homeDir($), undefined)
+  const bare = (dir: string) => dir.replace(/[\\/]+$/, '')
+  const sidOfPid = new Map<number, string>()
+  for (const proc of claude) {
+    for (const dir of new Set([bare(configDir), bare(proc.configDir !== '' ? proc.configDir : defaultDir)])) {
+      const file = sessionFileFacts(await $.fs.read(`${dir}/sessions/${proc.pid}.json`).catch(() => ''))
+      if (file.sessionId === sessionId) sidOfPid.set(proc.pid, sessionId)
+    }
+  }
+  return sessionHolderPid(claude, sidOfPid, sessionId)
+}
+
+/**
  * An orphan's sessions file (under its config dir, or the default one when it has none): whether it names this
  * session's own id (the orchestrator's own process, when it runs headless, is never told), and the session id it names.
  */
@@ -1720,7 +1741,7 @@ async function registerLate($: EngineInterface, entries: readonly SessionEntry[]
     }
     const inbox = { name: fromFile.name ?? launch.name, ...(fromFile.socketPath === undefined ? {} : { socketPath: fromFile.socketPath }) }
     const entry = newRegistryEntry(launch.args, launch.verdict, worker.pid, sessionId, launch.files, inbox, Math.floor(launch.launchedAt / 1000), launch.prompt)
-    const mode = resumeSid ? 'resume' : 'new'
+    const mode = registerMode(launch.verdict)
     const failed = await editRegistry($, async text => resumeGone(text, sessionId, mode) ?? registerEntry(text, entry, mode), freshText('headless-sessions.json'))
     trace($, 'worker.registered', { pid: worker.pid, sessionId, isRegistered: failed === undefined, isLate: true, ...(failed === undefined ? {} : messageFields(failed, 'reason')) })
     if (failed !== undefined) continue
@@ -1754,7 +1775,7 @@ async function registerFromResult(
   const sessionId = launch.verdict.resumeSid ?? outcome.sessionId
   const entry = newRegistryEntry(launch.args, launch.verdict, undefined, sessionId, launch.files, { name: launch.name }, Math.floor(launch.launchedAt / 1000), launch.prompt)
   const finished = config.completionWrites ? { outcome, endedSec: Math.floor((await $.clock.now()) / 1000) } : undefined
-  const mode = launch.verdict.resumeSid ? 'resume' : 'new'
+  const mode = registerMode(launch.verdict)
   const failed = await editRegistry($, async text => resumeGone(text, sessionId, mode) ?? registerFinished(text, entry, mode, finished), freshText('headless-sessions.json'))
   trace($, 'worker.registered', { sessionId, isRegistered: failed === undefined, isFinished: true, ...(failed === undefined ? {} : messageFields(failed, 'reason')) })
   if (failed !== undefined) return { sessionId, outcome, entry, failed }
@@ -2354,7 +2375,9 @@ async function launch($: EngineInterface, given: LaunchInput) {
   const base = `${runsDir}/${new Date(nowMs).toISOString().replace(/[-:T]/g, '').slice(0, 14)}-${slugify(filled.title ?? '')}`
   // The session name of this launch, reserved now: it is unique per launch, and the prompt file the mod writes is named by it
   // (a title and a second are not unique). A resume keeps its entry's name, so its prompt file adds the launch time.
-  const name = launchName(filled.title ?? '', nowMs, reg.entries, filled.resume_sid, issuedNames)
+  // A session_name given is the name (checkLaunch refuses one that is no SESSION_NAME or that another entry holds).
+  const givenName = typeof filled.session_name === 'string' && SESSION_NAME.test(filled.session_name) ? filled.session_name : undefined
+  const name = givenName ?? launchName(filled.title ?? '', nowMs, reg.entries, filled.resume_sid, issuedNames)
   issuedNames.add(name)
   const promptStem = filled.resume_sid === undefined ? name : `${name}-${new Date(nowMs).toISOString().replace(/[-:T]/g, '').slice(2, 14)}`
   // Every prompt the guards read goes to a prompt file of the mod's own, a prompt_file given alone too (a copy of exactly
@@ -2395,6 +2418,15 @@ async function launch($: EngineInterface, given: LaunchInput) {
     }
   }
   const explicitDir = explicit?.configDir
+  // A take-over: a resume of a session no entry has, under the discovered licence given. Its transcript is looked for
+  // where --resume reads it (that licence, the launch's dir) and a live claude process that holds the session refuses it.
+  let takeOver: TakeOverFacts | undefined
+  if (resumeSid !== undefined && explicitDir !== undefined && !reg.entries.some(one => one.session_id === resumeSid)) {
+    const transcript = machine.transcriptPath({ session_id: resumeSid, config_dir: explicitDir, cwd: args.dir })
+    const transcriptExists = transcript !== undefined && (await $.fs.exists(transcript).catch(() => false))
+    const holderPid = transcriptExists ? await sessionHolder($, reg.facts.claude, explicitDir, resumeSid) : undefined
+    takeOver = { configDir: explicitDir, transcriptExists, ...(holderPid === undefined ? {} : { holderPid }) }
+  }
   let pick: { exitCode: number; stdout: string; stderr?: string } | undefined
   if (resumeSid === undefined && explicitDir !== undefined) pick = { exitCode: 0, stdout: explicitDir }
   else if (resumeSid === undefined && picker === '') pick = { exitCode: 0, stdout: defaultDir }
@@ -2414,12 +2446,14 @@ async function launch($: EngineInterface, given: LaunchInput) {
     facts: reg.facts,
     pick,
     transcriptExists: resumeSid === undefined ? undefined : reg.facts.transcriptMtime.has(resumeSid),
+    ...(takeOver === undefined ? {} : { takeOver }),
+    ...(filled.session_name === undefined ? {} : { sessionName: String(filled.session_name) }),
     promptFileOk,
     dirOk: checks.dirOk,
     missingItems: promptText === undefined ? undefined : missingPromptItems(promptText, isSkill),
     ...machine.launchFacts(promptText),
   })
-  trace($, 'guard', verdict.ok ? { tool: 'launch_worker', isOk: true, configDir: verdict.configDir, resumeSid: verdict.resumeSid } : { tool: 'launch_worker', isOk: false, ...messageFields(verdict.reason, 'reason') })
+  trace($, 'guard', verdict.ok ? { tool: 'launch_worker', isOk: true, configDir: verdict.configDir, resumeSid: verdict.resumeSid, ...(verdict.isTakeOver === true ? { isTakeOver: true } : {}) } : { tool: 'launch_worker', isOk: false, ...messageFields(verdict.reason, 'reason') })
   if (!verdict.ok) return { deny: `${PLUGIN}: ${verdict.reason}` }
   if (own !== undefined) {
     trace($, 'launch.prompt', { promptFile: own.path, chars: own.composed.text.length, isInline: filled.prompt !== undefined, isSectionAdded: own.composed.isSectionAdded, isRulesAdded: own.composed.isRulesAdded, ...(own.copyOf === undefined ? {} : { isCopy: true }) })
@@ -2470,7 +2504,7 @@ const LAUNCH_REASON_MAX = 500
 async function spawnWorker(
   $: EngineInterface,
   args: LaunchArgs,
-  verdict: { configDir: string; resumeSid?: string; isConfigInherited?: boolean },
+  verdict: { configDir: string; resumeSid?: string; isConfigInherited?: boolean; isTakeOver?: boolean },
   entries: readonly SessionEntry[],
   before: ProcFacts,
   own: string | undefined,
@@ -2611,7 +2645,7 @@ async function spawnWorker(
   const inbox = { name: fromFile.name ?? name, ...(fromFile.socketPath === undefined ? {} : { socketPath: fromFile.socketPath }) }
   const entry = newRegistryEntry(args, verdict, worker.pid, sessionId, files, inbox, Math.floor(launchedAt / 1000), prompt)
   // A missing registry starts as an empty one, as REGISTER_SCRIPT starts it.
-  const mode = resumeSid ? 'resume' : 'new'
+  const mode = registerMode(verdict)
   const failed = await editRegistry($, async text => resumeGone(text, sessionId, mode) ?? registerEntry(text, entry, mode), freshText('headless-sessions.json'))
   if (failed === undefined && fromFile.sessionId === undefined) inboxWaits.push({ sessionId, pid: worker.pid, configDir: verdict.configDir, until: launchedAt + LATE_LAUNCH_SEC * 1000 })
   const note = failed === undefined ? 'registered' : writeFailed(failed)
@@ -2624,8 +2658,9 @@ async function spawnWorker(
   const copied = ownPrompt?.copyOf === undefined ? [] : [`a copy of ${ownPrompt.copyOf} as read`]
   const promptNote = ownPrompt === undefined ? '' : ` Prompt: ${ownPrompt.path} (written by the mod${[...copied, ...added].length === 0 ? '' : `; ${[...copied, ...added].join('; ')}`}).`
   const entryNote = fromEntry.length === 0 ? '' : ` From the entry: ${fromEntry.join(', ')}.`
+  const takeOverNote = verdict.isTakeOver === true ? ' Taken over: the session had no registry entry.' : ''
   return {
-    result: `Launched pid ${worker.pid}, session ${sessionId}, config_dir ${verdict.configDir}, ${note}. Name: ${inbox.name}; socket: ${inbox.socketPath ?? 'none'}. Result: ${files.result}; errors: ${files.err}.${pidNote}${promptNote}${entryNote}${launchRun.licenceNote ?? ''}${refusalNote}${warningLines}`,
+    result: `Launched pid ${worker.pid}, session ${sessionId}, config_dir ${verdict.configDir}, ${note}. Name: ${inbox.name}; socket: ${inbox.socketPath ?? 'none'}. Result: ${files.result}; errors: ${files.err}.${pidNote}${promptNote}${entryNote}${takeOverNote}${launchRun.licenceNote ?? ''}${refusalNote}${warningLines}`,
   }
 }
 
@@ -3075,7 +3110,8 @@ async function activate($: EngineInterface): Promise<void> {
         'a resume (resume_sid) takes dir, model, effort and title from its entry unless given. section appends a decisions section as binding; ' +
         'rules appends the standard rules block when the prompt lacks the items the guard checks. ' +
         'The sign-off guard reads only the prompt as given (the text, or the prompt_file as read); the section block and the rules block are appended after it and never read by it. ' +
-        'config_dir runs a fresh launch under a discovered licence (list_licences) instead of the licence picker.',
+        'config_dir runs a fresh launch under a discovered licence (list_licences) instead of the licence picker; with resume_sid of a session no entry has it takes that session over (registered, then resumed). ' +
+        'session_name names the session (its folder name, for a session reused across units of work) in place of a generated worker name.',
       inputSchema: LAUNCH_SCHEMA as unknown as Record<string, unknown>,
     })
     await $.tool.register({
@@ -3677,7 +3713,7 @@ export const register: Register = (on, options) => {
 
   // The launch's fields are paths, names, numbers and switches; the title and the section are free text and stay out
   // (the title's slug is in the run's file names); the prompt, inline or in its file, never reaches the trace.
-  const LAUNCH_FIELDS = ['dir', 'prompt_file', 'model', 'effort', 'need', 'resume_sid', 'timeout_minutes', 'rules', 'config_dir'] as const
+  const LAUNCH_FIELDS = ['dir', 'prompt_file', 'model', 'effort', 'need', 'resume_sid', 'timeout_minutes', 'rules', 'config_dir', 'session_name'] as const
   on('tool.call', { tool: TOOL }, ($, e) => tracedTool($, 'launch_worker', e, LAUNCH_FIELDS, () => launch($, e as unknown as LaunchInput))).catch(($, e, next) => {
     traceError($, 'launch_worker', next.error?.message ?? next.error?.kind)
     return next.called ? next(e) : { deny: `${PLUGIN}: launch_worker guard failed` }

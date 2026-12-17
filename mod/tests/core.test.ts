@@ -185,6 +185,9 @@ import {
   isDefaultConfigDir,
   desktopLineChars,
   desktopLines,
+  SESSION_NAME,
+  registerMode,
+  sessionHolderPid,
 } from '../hooks/core'
 import type { LaunchArgs, LaunchFacts } from '../hooks/core'
 import { PROBE_PS1, START_MATCH_MS } from '../hooks/host-windows'
@@ -567,6 +570,65 @@ describe('launch guard', () => {
     })
     expect(checkLaunch({ ...base, resume_sid: SID_UNREPORTED }, ctx({ transcriptExists: false })).ok).toBe(false)
     expect(checkLaunch({ ...base, resume_sid: 'ffffffff-0000-4000-8000-000000000000' }, ctx()).ok).toBe(false)
+  })
+  test('a take-over: a resume of a session no entry has needs the licence given, its transcript there for the dir, and no live holder', () => {
+    const own = 'ffffffff-0000-4000-8000-000000000000'
+    const resume = { ...base, resume_sid: own }
+    // Without config_dir it is an unknown id, as before.
+    expect(checkLaunch(resume, ctx())).toEqual({ ok: false, reason: `no registry entry for ${own}` })
+    expect(checkLaunch(resume, ctx({ takeOver: { configDir: '/fixture/lic/b', transcriptExists: false } }))).toEqual({
+      ok: false,
+      reason: `refused: no transcript of ${own} for /work/new under /fixture/lic/b: a session is taken over from the folder and the licence that created it`,
+    })
+    expect(checkLaunch(resume, ctx({ takeOver: { configDir: '/fixture/lic/b', transcriptExists: true, holderPid: 812 } }))).toEqual({
+      ok: false,
+      reason: `refused: pid 812 holds session ${own}: a session is taken over only once no process has it`,
+    })
+    // It runs under the licence given, never a pick, and is marked: its entry is appended, not merged.
+    expect(checkLaunch(resume, ctx({ pick: undefined, takeOver: { configDir: '/fixture/lic/b', transcriptExists: true } }))).toEqual({
+      ok: true,
+      configDir: '/fixture/lic/b',
+      resumeSid: own,
+      isTakeOver: true,
+    })
+    // The other refusals stay: the dir, the model, the effort, the title.
+    expect(checkLaunch({ ...resume, dir: HOME }, ctx({ takeOver: { configDir: '/fixture/lic/b', transcriptExists: true } })).ok).toBe(false)
+    expect(checkLaunch({ ...resume, model: '' }, ctx({ takeOver: { configDir: '/fixture/lic/b', transcriptExists: true } })).ok).toBe(false)
+    // A session an entry has is never a take-over: the entry's own checks decide, whatever is given.
+    expect(checkLaunch({ ...base, resume_sid: SID_ALIVE }, ctx({ transcriptExists: true, takeOver: { configDir: '/fixture/lic/b', transcriptExists: true } }))).toEqual({
+      ok: false,
+      reason: 'refused: pid 4101 of that session is alive',
+    })
+    expect(registerMode({ resumeSid: own, isTakeOver: true })).toBe('new')
+    expect(registerMode({ resumeSid: own })).toBe('resume')
+    expect(registerMode({})).toBe('new')
+  })
+  test('the holder of a session: a live claude whose command line or sessions file names it', () => {
+    const own = 'ffffffff-0000-4000-8000-000000000000'
+    const proc = (pid: number, cmdline: string) => ({ pid, comm: 'claude', cwd: '/work/new', configDir: '', cmdline })
+    const claude = [proc(11, 'claude'), proc(12, `claude --resume ${own}`), proc(13, 'claude -p --model opus')]
+    expect(sessionHolderPid(claude, new Map(), own)).toBe(12)
+    expect(sessionHolderPid([claude[0]!, claude[2]!], new Map([[13, own]]), own)).toBe(13)
+    expect(sessionHolderPid([claude[0]!, claude[2]!], new Map([[13, 'another']]), own)).toBeUndefined()
+    // A sessions file of a pid that is no live claude holds nothing.
+    expect(sessionHolderPid([claude[0]!], new Map([[99, own]]), own)).toBeUndefined()
+  })
+  test('a session_name: its form, and a name another entry holds', () => {
+    const named = [...REGISTRY, { session_id: 'eeeeeeee-0000-4000-8000-000000000000', name: 'app-backend', config_dir: '/fixture/lic/a' }]
+    expect(checkLaunch(base, ctx({ sessionName: 'app-backend' }))).toEqual({ ok: true, configDir: '/fixture/lic/a' })
+    for (const bad of ['', 'two words', "x'; rm -rf /", '-n', '.hidden', 'a'.repeat(65), 'tab\there']) {
+      const verdict = checkLaunch(base, ctx({ sessionName: bad }))
+      expect(verdict.ok).toBe(false)
+      expect(verdict.ok ? '' : verdict.reason).toStartWith('refused: session_name takes letters, digits, dots, dashes and underscores')
+    }
+    expect(checkLaunch(base, ctx({ entries: named, sessionName: 'app-backend' }))).toEqual({
+      ok: false,
+      reason: 'refused: session_name app-backend is the name of session eeeeeeee-0000-4000-8000-000000000000: resume that session (resume_sid) or give another name',
+    })
+    // The session's own name given again on its resume is no clash.
+    const own = checkLaunch({ ...base, resume_sid: 'eeeeeeee-0000-4000-8000-000000000000' }, ctx({ entries: named, transcriptExists: true, sessionName: 'app-backend' }))
+    expect(own).toEqual({ ok: true, configDir: '/fixture/lic/a', resumeSid: 'eeeeeeee-0000-4000-8000-000000000000' })
+    for (const name of ['app-radar-backend', 'app_radar.v2', 'A1', N]) expect(name).toMatch(SESSION_NAME)
   })
   test('the would-run command quotes every value', () => {
     const argv = buildLaunchArgv({ ...base, title: "it's" , dir: "/work/it's" }, { name: N, configDir: '/fixture/lic/a' }, '/work/r.json')
@@ -1904,6 +1966,10 @@ describe('session name and inbox of a launch', () => {
     expect(launchName('new', at, [{ session_id: SID_DEAD }], SID_DEAD)).toBe(N)
     expect(launchName('new', at, [{ session_id: SID_DEAD, name: "x'; rm -rf /" }], SID_DEAD)).toBe(N)
     expect(launchName('new', at, [{ session_id: SID_DEAD, name: 7 }], SID_DEAD)).toBe(N)
+    // A name a launch gave (session_name) is kept as a generated one is.
+    expect(launchName('new', at, [{ session_id: SID_DEAD, name: 'app-radar-backend' }], SID_DEAD)).toBe('app-radar-backend')
+    expect(launchName('new', at, [{ session_id: SID_DEAD, name: 'two words' }], SID_DEAD)).toBe(N)
+    expect(launchName('new', at, [{ session_id: SID_DEAD, name: `w-${'a'.repeat(70)}` }], SID_DEAD)).toBe(N)
   })
   test('the settings are one shell word with no blank and no quote shq would have to escape', () => {
     expect(JSON.parse(WORKER_SETTINGS)).toEqual({ crossSessionInbound: 'accept' })
