@@ -2375,7 +2375,7 @@ async function launch($: EngineInterface, given: LaunchInput) {
   const base = `${runsDir}/${new Date(nowMs).toISOString().replace(/[-:T]/g, '').slice(0, 14)}-${slugify(filled.title ?? '')}`
   // The session name of this launch, reserved now: it is unique per launch, and the prompt file the mod writes is named by it
   // (a title and a second are not unique). A resume keeps its entry's name, so its prompt file adds the launch time.
-  // A session_name given is the name (checkLaunch refuses one that is no SESSION_NAME or that another entry holds).
+  // A session_name given is the name (checkLaunch refuses one that is no SESSION_NAME, or that a session running in the launch's folder has).
   const givenName = typeof filled.session_name === 'string' && SESSION_NAME.test(filled.session_name) ? filled.session_name : undefined
   const name = givenName ?? launchName(filled.title ?? '', nowMs, reg.entries, filled.resume_sid, issuedNames)
   issuedNames.add(name)

@@ -187,6 +187,7 @@ import {
   desktopLines,
   SESSION_NAME,
   registerMode,
+  runsSession,
   sessionHolderPid,
 } from '../hooks/core'
 import type { LaunchArgs, LaunchFacts } from '../hooks/core'
@@ -612,8 +613,21 @@ describe('launch guard', () => {
     expect(sessionHolderPid([claude[0]!, claude[2]!], new Map([[13, 'another']]), own)).toBeUndefined()
     // A sessions file of a pid that is no live claude holds nothing.
     expect(sessionHolderPid([claude[0]!], new Map([[99, own]]), own)).toBeUndefined()
+    // A process that only mentions the id holds nothing: in its prompt, after ` -- `, or in another option's value.
+    const mentions = [
+      proc(21, `claude -p --model opus -n w-x --output-format json -- Binding decisions: the frontend session is ${own}`),
+      proc(22, `claude -p --model opus -- resume it with --resume ${own} once it has ended`),
+      proc(23, `claude -p --settings {"note":"${own}"} --model opus`),
+      proc(24, `claude --resume ${own}0`),
+    ]
+    expect(sessionHolderPid(mentions, new Map(), own)).toBeUndefined()
+    for (const line of [`claude --resume ${own}`, `claude -r ${own}`, `claude --resume=${own}`, `claude --session-id ${own}`, `claude --resume '${own}' -n x`, `claude.exe -p --resume "${own}" -- go`]) {
+      expect(runsSession(line, own)).toBe(true)
+    }
+    // The sessions file still tells a process that runs the session without naming it.
+    expect(sessionHolderPid(mentions, new Map([[21, own]]), own)).toBe(21)
   })
-  test('a session_name: its form, and a name another entry holds', () => {
+  test('a session_name: its form, and a name a session running in the same folder has', () => {
     const named = [...REGISTRY, { session_id: 'eeeeeeee-0000-4000-8000-000000000000', name: 'app-backend', config_dir: '/fixture/lic/a' }]
     expect(checkLaunch(base, ctx({ sessionName: 'app-backend' }))).toEqual({ ok: true, configDir: '/fixture/lic/a' })
     for (const bad of ['', 'two words', "x'; rm -rf /", '-n', '.hidden', 'a'.repeat(65), 'tab\there']) {
@@ -621,10 +635,16 @@ describe('launch guard', () => {
       expect(verdict.ok).toBe(false)
       expect(verdict.ok ? '' : verdict.reason).toStartWith('refused: session_name takes letters, digits, dots, dashes and underscores')
     }
-    expect(checkLaunch(base, ctx({ entries: named, sessionName: 'app-backend' }))).toEqual({
+    // An entry that is not running holds nothing, whatever its folder: the launch starts.
+    expect(checkLaunch(base, ctx({ entries: named, sessionName: 'app-backend' }))).toEqual({ ok: true, configDir: '/fixture/lic/a' })
+    expect(checkLaunch(base, ctx({ entries: [...REGISTRY, { ...named.at(-1)!, cwd: '/work/new' }], sessionName: 'app-backend' }))).toEqual({ ok: true, configDir: '/fixture/lic/a' })
+    // A session of that name running in the launch's folder refuses it; running in another folder it refuses nothing.
+    const running = (cwd: string) => REGISTRY.map(one => (one.pid === 4101 ? { ...one, name: 'app-backend', cwd } : one))
+    expect(checkLaunch(base, ctx({ entries: running('/work/new/'), sessionName: 'app-backend' }))).toEqual({
       ok: false,
-      reason: 'refused: session_name app-backend is the name of session eeeeeeee-0000-4000-8000-000000000000: resume that session (resume_sid) or give another name',
+      reason: `refused: session_name app-backend is the name of session ${SID_ALIVE}, running in that folder (pid 4101): resume it once it has ended (resume_sid) or give another name`,
     })
+    expect(checkLaunch(base, ctx({ entries: running('/work/other'), sessionName: 'app-backend' }))).toEqual({ ok: true, configDir: '/fixture/lic/a' })
     // The session's own name given again on its resume is no clash.
     const own = checkLaunch({ ...base, resume_sid: 'eeeeeeee-0000-4000-8000-000000000000' }, ctx({ entries: named, transcriptExists: true, sessionName: 'app-backend' }))
     expect(own).toEqual({ ok: true, configDir: '/fixture/lic/a', resumeSid: 'eeeeeeee-0000-4000-8000-000000000000' })

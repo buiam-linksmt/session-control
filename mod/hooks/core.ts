@@ -1205,7 +1205,7 @@ export const LAUNCH_SCHEMA = {
       minLength: 1,
       maxLength: 64,
       description:
-        'The name of the session (letters, digits, dots, dashes and underscores, starting with a letter or a digit), passed with -n and kept across resumes: for a session reused across units of work, the name of its folder. Refused when another entry holds it. Absent: a fresh launch gets a generated worker name and a resume keeps its entry\'s name.',
+        'The name of the session (letters, digits, dots, dashes and underscores, starting with a letter or a digit), passed with -n and kept across resumes: for a session reused across units of work, the name of its folder. Refused while another session of that name runs in the same folder. Absent: a fresh launch gets a generated worker name and a resume keeps its entry\'s name.',
     },
   },
 } as const
@@ -1348,9 +1348,21 @@ export function checkLaunch(args: LaunchArgs, ctx: LaunchFacts): LaunchVerdict {
     if (!SESSION_NAME.test(ctx.sessionName)) {
       return { ok: false, reason: 'refused: session_name takes letters, digits, dots, dashes and underscores, starts with a letter or a digit and has at most 64 characters' }
     }
-    const holder = ctx.entries.find(one => one.name === ctx.sessionName && one.session_id !== args.resume_sid)
+    // A name refuses a launch only while a session of that name runs in the launch's folder: an entry that is not
+    // running, or one running in another folder, holds nothing.
+    const holder = ctx.entries.find(
+      one =>
+        one.name === ctx.sessionName &&
+        one.session_id !== args.resume_sid &&
+        typeof one.cwd === 'string' &&
+        isSame(one.cwd, args.dir) &&
+        (isPidAlive(one, ctx.facts) || isPidStarting(one, ctx.facts)),
+    )
     if (holder !== undefined) {
-      return { ok: false, reason: `refused: session_name ${ctx.sessionName} is the name of session ${String(holder.session_id)}: resume that session (resume_sid) or give another name` }
+      return {
+        ok: false,
+        reason: `refused: session_name ${ctx.sessionName} is the name of session ${String(holder.session_id)}, running in that folder (pid ${String(holder.pid)}): resume it once it has ended (resume_sid) or give another name`,
+      }
     }
   }
 
@@ -1429,12 +1441,24 @@ export function registerMode(verdict: { resumeSid?: string; isTakeOver?: boolean
 }
 
 /**
- * The pid of a live claude process that holds a session: its command line names the session id (`--resume <id>`), or
- * the sessions file read for it does (`sidOfPid`: the session id of `<config dir>/sessions/<pid>.json`). Undefined
- * when none does.
+ * Whether a claude command line was started to run a session: the id is the value of `--resume`, `-r` or
+ * `--session-id`, bare or in quotes, among the options. What follows the first ` -- ` is the prompt (a launch of this
+ * mod passes it there) and is not read: a prompt may name any session id without running it.
+ */
+export function runsSession(cmdline: string, sessionId: string): boolean {
+  const cut = cmdline.indexOf(' -- ')
+  const options = cut === -1 ? cmdline : cmdline.slice(0, cut)
+  const id = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(^|\\s)(--resume|-r|--session-id)(=|\\s+)(["']?)${id}\\4(\\s|$)`).test(options)
+}
+
+/**
+ * The pid of a live claude process that holds a session: it was started to run it (runsSession), or the sessions file
+ * read for it names it (`sidOfPid`: the session id of `<config dir>/sessions/<pid>.json`). A process that only
+ * mentions the id, in its prompt for instance, holds nothing. Undefined when none does.
  */
 export function sessionHolderPid(claude: readonly ProcFact[], sidOfPid: ReadonlyMap<number, string>, sessionId: string): number | undefined {
-  return claude.find(one => one.cmdline.includes(sessionId) || sidOfPid.get(one.pid) === sessionId)?.pid
+  return claude.find(one => runsSession(one.cmdline, sessionId) || sidOfPid.get(one.pid) === sessionId)?.pid
 }
 
 /**

@@ -512,7 +512,8 @@ describe("launch_worker's config_dir", () => {
     // Nothing ran and nothing was registered so far.
     expect(launchCommands(world)).toEqual([])
     expect(world.files.get(REGISTRY)).toBe(before)
-    world.table.procs.delete(5200)
+    // A live claude that only mentions the id in its prompt holds nothing: the take-over goes ahead.
+    world.table.procs.set(5200, { ppid: 1, start: '9000', state: 'S', comm: 'claude', claude: { cwd: '/w/elsewhere', configDir: '', cmdline: `claude -p --model opus -n w-other -- The decisions name session ${SID_OWN}` } })
     const text = await answerOf($, 'launch_worker', { ...take, config_dir: 'second', session_name: 'work' })
     expect(text).toContain(`session ${SID_OWN}, config_dir ${CLAUDE}/second, registered.`)
     expect(text).toContain(' Taken over: the session had no registry entry.')
@@ -531,7 +532,7 @@ describe("launch_worker's config_dir", () => {
     expect(registry(world).filter(one => one.session_id === SID_OWN).length).toBe(1)
   })
 
-  test('a session_name names a fresh launch; the name of another entry and a name that is not one are refused before anything runs', { options: PICK_OPTIONS }, async ($, on) => {
+  test('a session_name names a fresh launch; a name that is not one, and the name of a session running in that folder, are refused before anything runs; once that session has ended the launch starts', { options: PICK_OPTIONS }, async ($, on) => {
     const world = mockWorld(on)
     seedLaunch(world)
     await startOrch($)
@@ -540,14 +541,22 @@ describe("launch_worker's config_dir", () => {
     expect(launchCommands(world)[0]).toContain(" -n 'app-backend' ")
     const sid = String(registry(world).at(-1)?.session_id)
     expect(registry(world).at(-1)?.name).toBe('app-backend')
-    world.table.procs.delete(7001)
+    // While that session runs in the folder, its name is taken there.
     expect(await answerOf($, 'launch_worker', { ...LAUNCH, title: 'second', session_name: 'app-backend' })).toBe(
-      `session-control: refused: session_name app-backend is the name of session ${sid}: resume that session (resume_sid) or give another name`,
+      `session-control: refused: session_name app-backend is the name of session ${sid}, running in that folder (pid 7001): resume it once it has ended (resume_sid) or give another name`,
     )
     expect(await answerOf($, 'launch_worker', { ...LAUNCH, title: 'third', session_name: 'two words' })).toBe(
       'session-control: refused: session_name takes letters, digits, dots, dashes and underscores, starts with a letter or a digit and has at most 64 characters',
     )
     expect(launchCommands(world).length).toBe(1)
+    // Once it has ended, no session of that name runs in the folder: the launch starts.
+    world.table.procs.delete(7001)
+    world.launch.sid = '50000000-aaaa-4bbb-8ccc-000000000007'
+    world.launch.pid = 7002
+    const second = await answerOf($, 'launch_worker', { ...LAUNCH, title: 'second', session_name: 'app-backend' })
+    expect(second).toContain('registered. Name: app-backend;')
+    expect(launchCommands(world).length).toBe(2)
+    expect(registry(world).filter(one => one.name === 'app-backend').length).toBe(2)
   })
 
   test('the debug trace names the config_dir given and the refusal, never anything of a licence file', { options: { ...PICK_OPTIONS, debug: true } }, async ($, on) => {
