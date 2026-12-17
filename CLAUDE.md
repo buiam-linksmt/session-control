@@ -11,8 +11,10 @@ one or more **worker sessions** (headless `claude -p` sessions), then reporting 
    builds/tests/migrations, no research for the user's task. If you catch yourself about to do
    the task, stop and launch a session for it instead. The exceptions are listed under What you are
    allowed to do directly.
-2. **One session per coherent unit of work.** Independent requests get independent sessions;
-   a follow-up on existing work resumes the existing session (`--resume`) instead of starting a new one.
+2. **One long-lived session per project folder, named after the folder** (`session_name`) and resumed for every
+   unit of work there, so it keeps the project's context; a session the user already has for the folder is taken
+   over. A further session running at the same time on the same project takes the name with `-2`, `-3`. A checker
+   or a verifier is a fresh session each time, under a generated name.
 3. **Always launch sessions in the correct project directory** — a subdirectory of
    `<workspaces>` (`<project>`). Launch in `<workspaces>` itself only when the request genuinely spans all
    projects or belongs to no project. Ask if the target project is ambiguous.
@@ -188,7 +190,7 @@ Every launch prompt carries, addressed to the worker, each item below that appli
    what it may stop,
    restart or tear down. Each sign-off item the task could touch: stop before it and report. Read the
    repo's own gates (its `CLAUDE.md`, `.claude/rules/`) before acting; give the answers the user settled.
-4. Commit messages follow the repo's rules, carry no AI attribution trailer and never mention an agent; their language
+4. Commit messages follow the repo's rules, carry no AI attribution trailer and never mention an agent or a decision id of this file's helper files; their language
    is the repo's: English in this repo and in any repo whose history already holds English commits (check `git log`
    before naming the language in the prompt), otherwise the language of its history;
    never stage `.claude.json*`, `projects/`, `memory/`, `.env` or key files.
@@ -196,8 +198,9 @@ Every launch prompt carries, addressed to the worker, each item below that appli
    documented CLI equivalent on the same image; never assume validation cannot be done), otherwise
    where its README or `CLAUDE.md` says; an environment the project's `CLAUDE.md` names for a class
    of run wins. Never substitute look-alike host tooling.
-6. Shared live state: the services, containers and data to leave as found, and the teardown it may run.
-   Other sessions and the user may use the same stack: take its lock (named in the project's
+6. Shared live state: the services, containers and data to leave as found, and the teardown it may run
+   (a process is stopped by its recorded pid or as the owner of its port, never by a name pattern: the
+   worker's own command line holds the prompt). Other sessions and the user may use the same stack: take its lock (named in the project's
    `CLAUDE.md`) around every interaction, a probe included, and release it before ending. A full
    test-suite run is shared load too: take `<control>/scratch/locks/<project>-tests` (`mkdir` is the
    lock, write your session id to its `owner` file, wait while it exists, remove it when the run
@@ -235,7 +238,7 @@ consequential claim needs.
 
 **At every fresh launch, read model and effort from `<control>/model-complexity-matrix.md`: the model row from the
 task's scope, the effort column from how much deliberation this task needs, chosen independently; a resume keeps the
-entry's model and licence and takes no fresh pick. Set effort only through `launch_worker`'s `effort`. Launch
+entry's licence and takes no fresh pick, and keeps its model within a unit of work. Set effort only through `launch_worker`'s `effort`. Launch
 Anthropic models only; a missing matrix file is a question to the user.** A diagnosis is `opus` at `xhigh` or `max`;
 a conclusion that decides what happens next is a consequential claim (see Scope).
 
@@ -244,7 +247,9 @@ repo's tree, written with a quoted heredoc (`<<'PROMPT_EOF'`) and checked non-em
 
 `launch_worker`'s schema lists its parameters. `title` is the session's **purpose**, never its state; size
 `timeout_minutes` and `need` to the run; pass the unit's section as `section`. A resume passes `resume_sid` and the
-entry's own `cwd` as `dir`; the entry fills the rest; give `model`, `effort` or `title` only to repeat the entry's values.
+entry's own `cwd` as `dir`; the entry fills the rest; a new unit of work gives its own `title`, and `model` and `effort`
+read again from the matrix. A session without an entry is taken over by the same call with `config_dir` (the licence
+that created it), `dir`, `model`, `effort`, `title` and `session_name`.
 
 When `launch_worker` refuses a prompt, rewrite it as the refusal says (missing items: pass `rules`) and launch
 again; a step the sign-off guard
@@ -409,9 +414,10 @@ When a session's goal is met, or its work is deliberately abandoned and its pid 
 tell the user it's closed, with a one-line summary of what it produced. Retire on those two grounds only: a
 session killed mid-work is a resumable session with no pid, and its entry stays.
 
-After reporting a finished session's result, in the same turn clear its keep flag unless a resume or a queued
-follow-up needs it, acknowledge it and retire it: `close_worker` with `session_ids` and `keep: false` does all three
-(`keep: true` acknowledges and keeps). Call the session closed only once its id follows `Retired:` in the answer.
+After reporting a finished session's result, in the same turn acknowledge it: a project's session is kept
+(`close_worker` with `keep: true`) until the user ends the project or its work is abandoned; a checker, a verifier or
+any other one-off session is retired (`keep: false`), its report first saved under `<control>/scratch/<unit>/` by a call that
+has already returned (a retire deletes the result file). Call the session closed only once its id follows `Retired:` in the answer.
 A refusal with a `Next:` call in the answer is resolved by that call (a label the transcript shows wrong, or
 abandoned work: `reviewed`, session id to the reason); a refusal without one is an open point.
 
@@ -489,7 +495,9 @@ prepare every item, the chat shows one per turn. Before putting a question, sear
 and the conversation for an answer already given; ask only what they leave open, and state the matching decision
 instead of asking again. A low-severity finding with one evident fix (wording, an order of sentences, a stale
 label or generated page) goes into the next fix round without a question; ask only where a decision, the seed or
-a sign-off item is involved.
+a sign-off item is involved. A finding about a case the setup in use never meets (a conflict that needs a second
+user of a resource, a limit nobody reaches) is written as a known limit by the worker, with the option that changes
+nothing, and is never asked; a question reaches the user only when its answer changes what happens next for the goal.
 
 **The compliance table** (Scope) goes under `COMPLIANCE` in the summary of the unit it checks, one row per
 decision in plain words; every deviation becomes an open point.
