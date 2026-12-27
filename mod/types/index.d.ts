@@ -6,7 +6,19 @@ export type SessionEntry = {
   title?: string
   session_id?: string
   config_dir?: string
+  /** The worker's pid on the host while it runs (what /proc is checked by); dropped when its completion is harvested. */
   pid?: number
+  /**
+   * The pid the worker has inside its own pid namespace (a worker inside a container), beside `pid`: its sessions file
+   * is `<config_dir>/sessions/<ns_pid>.json`. Absent for a worker on the host; dropped with `pid`.
+   */
+  ns_pid?: number
+  /**
+   * The devcontainer the worker runs in (launch_worker's devcontainer_workspace and devcontainer_config): the host
+   * path of the workspace folder the container was started for, and of its devcontainer configuration file. A resume
+   * runs in the same one. Absent for a worker on the host.
+   */
+  devcontainer?: { workspace: string; config: string }
   model?: string
   effort?: string
   cwd?: string

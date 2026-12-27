@@ -8,11 +8,18 @@
 // target names and is no zombie (state Z, `exited`: ended, its entry kept until its parent reaps it), and never when it
 // is this helper or one of its ancestors (the session's own process among them).
 //
+// A stop with a `container` (the id of a running Docker container: the worker of a devcontainer) lists and checks the
+// same way, on this machine's /proc, where the container's processes stand under host pids; only the signal goes
+// another way, since the host user cannot signal them: `docker exec -u 0 <container> kill -<SIGNAL> <pid inside>`, the
+// pid inside read from the `NSpid:` line of /proc/<pid>/status (containerPid).
+//
 // The live /proc only: SC_HELPER_PROC_ROOT (the probe's fake tree for its tests) is never honoured here, since a fake
 // tree's pids would be signalled on the real machine.
 
+import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 
+import { nsPidsOf } from './linux.mjs'
 import { HelperError, count } from './protocol.mjs'
 
 /** The most seconds a stop waits after TERM. */
@@ -128,8 +135,45 @@ function where(target) {
   return stat?.start !== target.start ? 'gone' : stat.state === 'Z' ? 'exited' : 'alive'
 }
 
-/** Sends a signal; the exit code `kill` would give (0 sent, 1 not). */
-function signal(pid, name) {
+/** How long one `docker exec ... kill` may take. */
+const DOCKER_KILL_MS = 8_000
+
+/** The container of a stop request: undefined without one; an id as `docker ps -q` prints it, or BAD_REQUEST. */
+function containerOf(request) {
+  const id = request.container
+  if (id === undefined) return undefined
+  if (typeof id !== 'string' || !/^[0-9a-f]{12,64}$/.test(id)) throw new HelperError('BAD_REQUEST')
+  return id
+}
+
+/**
+ * The pid a process has inside the container whose pid namespace is `level` namespaces below this machine's (the
+ * `level`-th number after the first of its `NSpid:` line; without a level, the last one). Undefined when the process
+ * is in no namespace that deep, or its status cannot be read: it is not signalled then.
+ */
+function containerPid(pid, level) {
+  const numbers = nsPidsOf(readText(`/proc/${pid}/status`), pid)
+  return level === undefined ? numbers.at(-1) : numbers[level]
+}
+
+/** How many pid namespaces below this machine's a process is (0: this machine's own); undefined when it is gone. */
+function nsLevel(pid) {
+  const status = readText(`/proc/${pid}/status`)
+  return status === undefined ? undefined : nsPidsOf(status, pid).length - 1
+}
+
+/**
+ * Sends a signal; the exit code `kill` would give (0 sent, 1 not). With a container the signal is sent inside it, as
+ * root, to the pid the process has there, and the exit code is `docker exec`'s (kill's own; 1 when docker did not run
+ * or the process has no pid inside).
+ */
+function signal(pid, name, inside) {
+  if (inside !== undefined) {
+    const inner = containerPid(pid, inside.level)
+    if (inner === undefined) return 1
+    const ran = spawnSync('docker', ['exec', '-u', '0', inside.container, 'kill', `-${name.replace(/^SIG/, '')}`, inner], { stdio: 'ignore', timeout: DOCKER_KILL_MS, killSignal: 'SIGKILL' })
+    return typeof ran.status === 'number' ? ran.status : 1
+  }
   try {
     process.kill(pid, name)
     return 0
@@ -148,13 +192,13 @@ function waitGone(targets, seconds) {
   return waited
 }
 
-/** One group of targets: TERM, the re-checks, KILL to those left, the re-checks. */
-function group(targets, wait, own, lines) {
+/** One group of targets: TERM, the re-checks, KILL to those left, the re-checks. `inside`: the container the signals go through. */
+function group(targets, wait, own, lines, inside) {
   const live = []
   for (const target of targets) {
     if (own.has(target.pid)) lines.push(`X\t${target.pid}\town`)
     else if (isSame(target)) {
-      const code = signal(target.pid, 'SIGTERM')
+      const code = signal(target.pid, 'SIGTERM', inside)
       lines.push(`S\t${target.pid}\tTERM\t${Date.now()}\t${code}`)
       live.push(target)
     } else lines.push(`X\t${target.pid}\tgone`)
@@ -170,7 +214,7 @@ function group(targets, wait, own, lines) {
   if (rest.length === 0) return
   for (const target of rest) {
     if (!isSame(target)) continue
-    const code = signal(target.pid, 'SIGKILL')
+    const code = signal(target.pid, 'SIGKILL', inside)
     lines.push(`S\t${target.pid}\tKILL\t${Date.now()}\t${code}`)
   }
   const after = waitGone(rest, KILL_WAIT)
@@ -179,17 +223,20 @@ function group(targets, wait, own, lines) {
 
 /**
  * `{wait, targets}`: the stop: the root (the first target), then every descendant still alive after it, together; then
- * the end state of each. `{out}`.
+ * the end state of each. With `container` (a container id) every signal is sent inside that container (signal): the
+ * root is a process of it, and its pid namespace is the root's. `{out}`.
  */
 export function stopProcesses(request) {
   if (process.platform !== 'linux') throw new HelperError('UNSUPPORTED')
   const wait = count(request, 'wait')
   if (wait > MAX_WAIT) throw new HelperError('BAD_REQUEST')
+  const container = containerOf(request)
   const [root, ...descendants] = targetsOf(request)
   const own = new Set([process.pid, ...ancestors(snapshot())])
+  const inside = container === undefined ? undefined : { container, level: nsLevel(root.pid) }
   const lines = []
-  group([root], wait, own, lines)
-  group(descendants.filter(isSame), wait, own, lines)
+  group([root], wait, own, lines, inside)
+  group(descendants.filter(isSame), wait, own, lines, inside)
   for (const target of [root, ...descendants]) {
     const status = where(target)
     lines.push(status === 'gone' ? `F\t${target.pid}\tgone\t` : `F\t${target.pid}\t${status}\t${statOf(target.pid)?.state ?? ''}`)

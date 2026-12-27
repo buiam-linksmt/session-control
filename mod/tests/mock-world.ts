@@ -42,19 +42,30 @@ export type World = {
   toasts: string[]
   /** The Bash and PowerShell calls that reached the bottom of the chain (the guard let them through), and the file tools'. */
   passed: { tool: string; input: Record<string, unknown> }[]
+  /** What such a call does on the machine (the gate's tests: an Edit that writes its file); not set: nothing. */
+  onPassed?: (tool: string, input: Record<string, unknown>) => void
   /**
    * Where the next launch's worker runs: its cwd and the session id its sessions file names. With `isFound` its command
    * line carries the model unquoted, as the shell hands it on, so the launch finds and registers the worker; without, the
    * quotes stay and the launch answers that no worker appeared (what the older tests rely on). `pid` is the worker's pid
    * (7001 when not set). With `isFileLate` its sessions file is not written at the launch: the test writes it when the
-   * engine would have (a resumed session's engine writes it once it has loaded the transcript).
+   * engine would have (a resumed session's engine writes it once it has loaded the transcript). `nsPid` is the pid a
+   * worker launched inside a devcontainer has there (23 when not set).
    */
-  launch: { cwd: string; sid: string; isFound?: boolean; pid?: number; isFileLate?: boolean }
+  launch: { cwd: string; sid: string; isFound?: boolean; pid?: number; isFileLate?: boolean; nsPid?: number }
+  /**
+   * The running devcontainers, by `devcontainerKey` of their workspace folder and configuration file: the container's id
+   * as `docker ps -q` prints it, and the host config directory it mounts as its own (where the engine inside writes its
+   * sessions files). A `devcontainer exec` launch into one starts its worker there, as the host sees it: under a host pid,
+   * with no cwd and no environment to read, its pid inside on its NSpid line.
+   */
+  containers: Map<string, { id: string; configDir: string }>
   /**
    * Operations made to fail: `tree` (the helper's listing answers ok:false IO), `stop` (the helper's stop sends nothing
-   * and answers ok:false IO), `helper` (node starts but the helper script is not there: exit 1, nothing on stdout).
+   * and answers ok:false IO), `helper` (node starts but the helper script is not there: exit 1, nothing on stdout),
+   * `docker` (docker ps exits 1: the daemon cannot be reached).
    */
-  breaks: Set<'tree' | 'stop' | 'helper'>
+  breaks: Set<'tree' | 'stop' | 'helper' | 'docker'>
   /** Every path $.fs.stat was asked about, in order (with `resolve` marked `+resolve`). */
   statted: string[]
   /** Every folder $.fs.list was asked for, in order. */
@@ -91,21 +102,66 @@ export type World = {
 
 const ok = (stdout = '', exitCode = 0) => ({ exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
 
+/** The key of a devcontainer in `World.containers`. */
+export const devcontainerKey = (workspace: string, config: string) => `${workspace}\n${config}`
+
+/** The words of a shell command line: single-quoted parts taken whole, a backslash keeping the character after it. */
+export function shellWords(command: string): string[] {
+  const words: string[] = []
+  let word: string | undefined
+  for (let at = 0; at < command.length; at++) {
+    const char = command[at] ?? ''
+    if (char === "'") {
+      const end = command.indexOf("'", at + 1)
+      word = (word ?? '') + command.slice(at + 1, end < 0 ? command.length : end)
+      at = end < 0 ? command.length : end
+    } else if (char === '\\') word = (word ?? '') + (command[++at] ?? '')
+    else if (/\s/.test(char)) {
+      if (word !== undefined) words.push(word)
+      word = undefined
+    } else word = (word ?? '') + char
+  }
+  if (word !== undefined) words.push(word)
+  return words
+}
+
 /** The probe's lines over the table and the map, as the helper's probe prints them for its arguments. */
 function probeLines(world: World, args: readonly string[]): string {
   const lines: string[] = []
-  for (const [pid, proc] of world.table.procs) if (proc.claude !== undefined) lines.push(['P', pid, 'claude', proc.claude.elapsedSec ?? 3, proc.claude.cwd, proc.claude.configDir, proc.claude.cmdline].join('\t'))
+  const fileOf = (path: string): Record<string, unknown> => {
+    try {
+      return JSON.parse(world.files.get(path) ?? '{}') as Record<string, unknown>
+    } catch {
+      return {}
+    }
+  }
+  // The candidate config dirs for a process /proc gives no cwd for, or one inside a container: the c: arguments, then the pid: ones'.
+  const dirs = [...new Set([...args.filter(arg => arg.startsWith('c:')).map(arg => arg.slice(2)), ...args.filter(arg => arg.startsWith('pid:')).map(arg => arg.slice(4).split('|')[1] ?? '')])].filter(dir => dir !== '' && dir !== '~')
+  for (const [pid, proc] of world.table.procs) {
+    if (proc.claude === undefined) continue
+    const inner = proc.nsPid ?? pid
+    let { cwd } = proc.claude
+    let configDir = inner === pid ? proc.claude.configDir : ''
+    if (cwd === '' || inner !== pid) {
+      const dir = dirs.find(one => {
+        const file = fileOf(`${one}/sessions/${inner}.json`)
+        return String(file.procStart ?? '') === proc.start && typeof file.cwd === 'string' && file.cwd !== ''
+      })
+      if (dir !== undefined) {
+        if (cwd === '') cwd = String(fileOf(`${dir}/sessions/${inner}.json`).cwd)
+        configDir = dir
+      }
+    }
+    lines.push(['P', pid, 'claude', proc.claude.elapsedSec ?? 3, cwd, configDir, proc.claude.cmdline].join('\t'))
+    if (inner !== pid) lines.push(['N', pid, inner].join('\t'))
+  }
   for (const arg of args) {
     if (arg.startsWith('pid:')) {
       const [pid = '', cfg = ''] = arg.slice(4).split('|')
       const proc = world.table.procs.get(Number(pid))
       if (proc === undefined) continue
-      let file: Record<string, unknown> = {}
-      try {
-        file = JSON.parse(world.files.get(`${cfg}/sessions/${pid}.json`) ?? '{}') as Record<string, unknown>
-      } catch {
-        file = {}
-      }
+      // The sessions file of a process inside a container is the one of its pid there.
+      const file = fileOf(`${cfg}/sessions/${proc.nsPid ?? pid}.json`)
       lines.push(['A', pid, proc.comm, proc.start, String(file.procStart ?? ''), String(file.sessionId ?? ''), proc.state].join('\t'))
     } else if (arg.startsWith('t:')) {
       const [sid = '', cfg = ''] = arg.slice(2).split('|')
@@ -127,6 +183,7 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
     toasts: [],
     passed: [],
     launch: { cwd: '/w/work', sid: 'abcdabcd-0000-4000-8000-000000000001' },
+    containers: new Map(),
     breaks: new Set(),
     statted: [],
     listed: [],
@@ -256,6 +313,13 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
       const isThere = argv[1] === '-d' ? isDir(path) || ['/w/work', ORCH].includes(path) : argv[1] === '-s' ? (files.get(real(path)) ?? '') !== '' : files.has(real(path)) || isDir(path)
       return { value: ok('', isThere ? 0 : 1) }
     }
+    // docker ps -q with the two label filters of a devcontainer: the id of the running container, or nothing.
+    if (cmd === 'docker' && argv[1] === 'ps') {
+      if (world.breaks.has('docker')) return { value: { ...ok('', 1), stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n' } }
+      const label = (name: string) => argv.find(one => one.startsWith(`label=${name}=`))?.slice(`label=${name}=`.length) ?? ''
+      const found = world.containers.get(devcontainerKey(label('devcontainer.local_folder'), label('devcontainer.config_file')))
+      return { value: ok(found === undefined ? '' : `${found.id}\n`) }
+    }
     if (cmd === 'git') {
       const answer = world.git?.(argv.slice(1))
       return { value: answer === undefined ? ok('', 128) : ok(answer.stdout, answer.exitCode) }
@@ -271,6 +335,27 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
   on('tool.call', { tool: 'Bash' }, ($, e) => {
     const command = String((e as { command?: unknown }).command ?? '')
     world.passed.push({ tool: 'Bash', input: { ...(e as object) } as Record<string, unknown> })
+    world.onPassed?.('Bash', { ...(e as object) } as Record<string, unknown>)
+    // A launch inside a devcontainer: `devcontainer exec ... sh -c '<inner>'`. The worker is a process of the container:
+    // the host sees it under a host pid with its pid inside on its NSpid line, and reads neither its cwd nor its
+    // environment; the engine inside writes its sessions file, named by the pid inside, with its cwd, into the config
+    // directory the container mounts. Nothing starts when no such container runs.
+    const words = shellWords(command)
+    const exec = words.indexOf('exec', words.indexOf('devcontainer'))
+    if (words.includes('devcontainer') && exec > 0 && (e as { run_in_background?: unknown }).run_in_background === true) {
+      const option = (name: string) => words[words.indexOf(name, exec) + 1] ?? ''
+      const container = world.containers.get(devcontainerKey(option('--workspace-folder'), option('--config')))
+      const inner = shellWords(words[words.indexOf('-c', exec) + 1] ?? '')
+      const flag = (name: string) => (inner.includes(name) ? inner[inner.indexOf(name) + 1] : undefined)
+      if (container !== undefined && inner.includes('claude') && inner.includes('-p')) {
+        const pid = world.launch.pid ?? 7001
+        const nsPid = world.launch.nsPid ?? 23
+        const resume = flag('--resume')
+        world.table.procs.set(pid, { ppid: 6999, start: '777', state: 'S', comm: 'claude', nsPid, claude: { cwd: '', configDir: '', cmdline: `claude -p --model ${flag('--model') ?? ''}${resume === undefined ? '' : ` --resume ${resume}`} -n ${flag('-n') ?? ''} --dangerously-skip-permissions --output-format json` } })
+        if (world.launch.isFileLate !== true) files.set(`${container.configDir}/sessions/${nsPid}.json`, JSON.stringify({ pid: nsPid, sessionId: world.launch.sid, cwd: world.launch.cwd, procStart: '777' }))
+      }
+      return { result: 'Command running in background with ID: mock' }
+    }
     const model = (world.launch.isFound === true ? /--model '?([^'\s]+)'?/ : /--model (\S+)/).exec(command)?.[1]
     if ((e as { run_in_background?: unknown }).run_in_background === true && model !== undefined && command.includes(' -p ')) {
       const pid = world.launch.pid ?? 7001
@@ -287,6 +372,7 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
   for (const tool of ['Edit', 'Write', 'NotebookEdit', 'MultiEdit']) {
     on('tool.call', { tool } as never, (($: unknown, e: Record<string, unknown>) => {
       world.passed.push({ tool, input: { ...e } })
+      world.onPassed?.(tool, { ...e })
       return { result: 'done' }
     }) as never)
   }

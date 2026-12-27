@@ -14,6 +14,7 @@ import { NOW_MS } from './fixtures'
 import { HOME, OPTIONS, ORCH, POWERSHELL, REGISTRY, WIN_ENV, WIN_ORCH, WIN_REGISTRY, mockWorld, startWinOrch, winBase, winFiles, winGiven as given } from './mock-world'
 import type { World } from './mock-world'
 import { echoPrompt, noticeLines, poll, seedOrch, startOrch, storeOf, toastsOf, userPrompt } from './notice-kit'
+import { windowsTest } from './windows-host'
 
 const LOCKS = '/w/locks'
 const OTHER_LOCKS = '/w/other-locks'
@@ -150,7 +151,7 @@ describe('lock-holder', () => {
     expect(toastsOf(world.toasts, 'lock-holder')).toEqual([])
   })
 
-  test('the notices option off: no lock folder is listed and nothing is told', { options: { ...LOCK_OPTIONS, notices: 'off' } }, async ($, on) => {
+  test('the notices option off: no lock folder is listed and nothing is told', { options: { ...LOCK_OPTIONS, notices: 'off', instructionGate: false } }, async ($, on) => {
     const world = mockWorld(on)
     const store = storeOf(on)
     seedOrch(world)
@@ -285,7 +286,7 @@ function winWorld(on: On, alive: number[]) {
 const WIN_OPTIONS = { orchestratorDir: WIN_ORCH, registryPath: '~/.claude/headless-sessions.json', pollSeconds: 10, lockDirs: 'C:\\w\\locks' }
 
 describe('Windows host', () => {
-  test('lock-holder: a dead holder in a C:\\ lock folder is told once, an alive one never (the probe proves it); a JSON lock\'s pid_start is not compared on Windows', { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest('lock-holder: a dead holder in a C:\\ lock folder is told once, an alive one never (the probe proves it); a JSON lock\'s pid_start is not compared on Windows', { options: WIN_OPTIONS }, async ($, on) => {
     const w = winWorld(on, [6100, 6200])
     storeOf(on)
     w.files.set(`${WIN_ORCH}/CLAUDE.md`, '# Role: Session Orchestrator\n')
@@ -299,7 +300,7 @@ describe('Windows host', () => {
     expect(w.probes.some(args => args.includes('pid:6000|~') && args.includes('pid:6100|~'))).toBe(true)
   })
 
-  test('registry-unreadable: an empty registry for 5 minutes is told once', { options: { ...WIN_OPTIONS, lockDirs: '' }, timeoutMs: 30_000 }, async ($, on) => {
+  windowsTest('registry-unreadable: an empty registry for 5 minutes is told once', { options: { ...WIN_OPTIONS, lockDirs: '' }, timeoutMs: 30_000 }, async ($, on) => {
     const w = winWorld(on, [])
     storeOf(on)
     w.files.set(`${WIN_ORCH}/CLAUDE.md`, '# Role: Session Orchestrator\n')

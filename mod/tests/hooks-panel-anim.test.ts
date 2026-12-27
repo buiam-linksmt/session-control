@@ -413,7 +413,8 @@ describe('desktopPreview animate: the loop runs whenever the pane draws it and o
       }
     })
 
-    test(`under desktopAnimation ${variant}: each period's dispatch late, the frames still follow the clock and one loop lasts ${loop} ms`, MODE, async ($, on) => {
+    // Under smooth, 4.4 to 5.0 s in a full run of the suite, every file at once: the kit's default of 5000 ms failed it.
+    test(`under desktopAnimation ${variant}: each period's dispatch late, the frames still follow the clock and one loop lasts ${loop} ms`, { ...MODE, timeoutMs: 20_000 }, async ($, on) => {
       const late = tick / 2
       const period = tick + late
       // Each period's dispatch answers `late` milliseconds after it was asked, as on an engine with dispatch latency.

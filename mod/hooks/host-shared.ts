@@ -4,8 +4,8 @@
 
 import type { FsStat } from 'claude-code'
 
-import type { LaunchArgs } from './core'
-import { buildLaunchArgv } from './core'
+import type { Devcontainer, LaunchArgs } from './core'
+import { buildLaunchArgv, containerIdOf, containerPsArgv, devcontainerUpText } from './core'
 import type { HostPort, LaunchTarget, ProcTree, StopReport, StopStatus, StopStep, StopTarget, TailShape, TreeProc } from './host'
 
 /** Writes a file that is not there ($.fs.write makes the directories); a file that is there but cannot be read is left alone. */
@@ -25,6 +25,28 @@ export function bashLaunchCommand(args: LaunchArgs, target: LaunchTarget, result
   return buildLaunchArgv(args, target, resultFile, errFile)[2] ?? ''
 }
 
+/** How long the `docker ps` that looks for a devcontainer's running container may take. */
+export const CONTAINER_PS_TIMEOUT_MS = 15_000
+
+/**
+ * The running container of a devcontainer, by `docker ps` with the two labels `devcontainer up` sets (containerPsArgv):
+ * its id, or why none is known (`why`: docker did not run or failed; undefined when docker listed no container).
+ */
+export async function findContainer(port: HostPort, container: Devcontainer): Promise<{ id: string } | { id?: undefined; why?: string }> {
+  const ran = await port.run(containerPsArgv(container), { timeoutMs: CONTAINER_PS_TIMEOUT_MS }).catch((err: unknown) => ({ exitCode: -1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }))
+  if (ran.exitCode !== 0) return { why: `docker ps failed (exit ${ran.exitCode})${ran.stderr.trim() === '' ? '' : `: ${ran.stderr.trim().split('\n')[0]?.slice(0, 160) ?? ''}`}` }
+  const id = containerIdOf(ran.stdout)
+  return id === undefined ? {} : { id }
+}
+
+/** Why no running container of a devcontainer is known, in words: what was looked for, what went wrong, and how one is started. */
+export function noContainerText(container: Devcontainer, why?: string): string {
+  return (
+    `no running container was found for the devcontainer (workspace ${container.workspace}, config ${container.config})` +
+    `${why === undefined ? '' : `: ${why}`}; start it with: ${devcontainerUpText(container)}`
+  )
+}
+
 /** The transcript tail of the log pane: its last 600 lines, each cut to 20000 characters. */
 export const PANE_TAIL: TailShape = { lines: 600, width: 20000 }
 
@@ -39,6 +61,9 @@ export const STOP_WAIT_SECONDS = 10
 
 /** How long a stop may run in one process: the root's wait and the descendants' wait, each with the re-checks after KILL. */
 export const STOP_TIMEOUT_MS = 45_000
+
+/** The same for a stop inside a container, whose every signal is a `docker exec` of its own. */
+export const CONTAINER_STOP_TIMEOUT_MS = 120_000
 
 /**
  * What the tree listing and the stop print (the helper's processTree and stopProcesses on Linux, TREE_PS1 on Windows),
@@ -119,4 +144,19 @@ export function unstoppable(tree: ProcTree, target: StopTarget): StopReport | un
   if (tree.root === undefined || tree.root.pid !== target.pid || tree.root.start !== target.start) return { tree, steps: [step('gone')], final: [{ pid: target.pid, status: 'gone', state: '' }], notes: [] }
   if (tree.ancestors.includes(target.pid)) return { tree, steps: [step('own')], final: [{ pid: target.pid, status: 'alive', state: tree.root.state }], notes: [] }
   return undefined
+}
+
+/**
+ * The answer of a stop of a devcontainer worker whose running container was not found: no signal can be sent there, so
+ * every process of the tree is answered as not signalled (`container`) and as the listing found it: alive, or exited
+ * for a zombie; never gone.
+ */
+export function containerless(tree: ProcTree, note: string): StopReport {
+  const procs = [...(tree.root === undefined ? [] : [tree.root]), ...tree.descendants]
+  return {
+    tree,
+    steps: procs.map((one): StopStep => ({ kind: 'skip', pid: one.pid, reason: 'container' })),
+    final: procs.map(one => ({ pid: one.pid, status: one.state === 'Z' ? ('exited' as const) : ('alive' as const), state: one.state })),
+    notes: [note],
+  }
 }

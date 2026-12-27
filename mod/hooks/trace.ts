@@ -217,6 +217,20 @@ export function traceMessage(text: string, max = TRACE_MAX_MESSAGE): string {
   return text.replace(ECHO_TAIL, '$1 …').replace(QUOTED, '…').slice(0, max)
 }
 
+/** The most characters of a hook failure's message that a tool's answer repeats. */
+export const FAILURE_MAX_MESSAGE = 300
+
+/**
+ * A tool's answer when its hook failed (`next.error` of its `.catch` handler): what failed, then why as the engine
+ * gave it: a timeout said as one, the message on one line, redacted and cut at FAILURE_MAX_MESSAGE characters; with
+ * no message, that none was given. The caller sees the reason without the trace.
+ */
+export function failureText(what: string, error: { readonly kind?: unknown; readonly message?: unknown } | undefined): string {
+  const message = typeof error?.message === 'string' ? redact(error.message).replace(/\s+/g, ' ').trim().slice(0, FAILURE_MAX_MESSAGE) : ''
+  const parts = [...(error?.kind === 'timeout' ? ['timed out'] : []), ...(message === '' ? [] : [message])]
+  return `${what} failed: ${parts.length === 0 ? 'the engine gave no reason' : parts.join('; ')}`
+}
+
 /** An error or refusal as trace fields: its kind when one is known, and the message as traceMessage keeps it. */
 export function messageFields(text: string, name = 'message'): Record<string, string> {
   const kind = messageKind(text)

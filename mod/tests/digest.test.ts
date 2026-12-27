@@ -143,7 +143,7 @@ describe('turn_digest', () => {
     )
   })
 
-  test('the key of an orchestrator directory that is gone is dropped at the load\'s first notice pass; this directory\'s and other keys stay', { options: OPTIONS }, async ($, on) => {
+  test('the key of an orchestrator directory that is gone is dropped at the load\'s first notice pass; this directory\'s and other keys stay', { options: { ...OPTIONS, instructionGate: false } }, async ($, on) => {
     const world = mockWorld(on)
     const store = storeOf(on, { [digestStoreKey('/w/gone')]: { lastCallAt: 1 }, [digestStoreKey(ORCH)]: { lastCallAt: 2 }, 'other:/w/gone': 3 })
     seedOrch(world)

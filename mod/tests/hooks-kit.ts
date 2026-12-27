@@ -121,6 +121,8 @@ export const LINUX_FIXTURE = { isProbeBroken: false, isAppendBroken: false, trac
 export const REGISTRY_READS = { isCurrent: false }
 /** The pause a task notification's prompt races its harvest against (PROMPT_HARVEST_SEC of register.tsx), in seconds. */
 export const PROMPT_HARVEST_SEC = 3
+/** A test sets a message to make every fs.write of the world fail with it (the engine refusing a write). */
+export const WRITE_FAILS: { message: string | undefined } = { message: undefined }
 // The orchestrator's agreed-decisions.md, when a test serves one (undefined: the file is missing).
 export const DECISIONS: { text: string | undefined } = { text: undefined }
 export const BIG_PROMPT = `Wait in the foreground; report git status -sb; no attribution. ${'x'.repeat(30_000)}`
@@ -300,6 +302,7 @@ export function world(on: On, pickStdout = '/fixture/lic/a\n', promptFileExists 
     return 'BAD_OP'
   }
   on('fs.write', ($, e) => {
+    if (WRITE_FAILS.message !== undefined) throw new Error(WRITE_FAILS.message)
     w.writes.push({ path: seen(e.path), text: e.text })
     return { value: undefined }
   })

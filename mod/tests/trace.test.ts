@@ -5,9 +5,11 @@ import {
   TRACE_CHUNK_BYTES,
   TRACE_KEEP,
   TRACE_MAX_BYTES,
+  FAILURE_MAX_MESSAGE,
   TRACE_MAX_MESSAGE,
   TRACE_MAX_STRING,
   chunkLines,
+  failureText,
   isTraceSwitch,
   localIso,
   messageFields,
@@ -296,6 +298,30 @@ describe('messages', () => {
   test('the picker shows as its executable\'s name and the number of its arguments', () => {
     expect(shownPicker(['/home/u/bin/pick', '--need', '40'])).toEqual({ picker: 'pick', args: 2 })
     expect(shownPicker(['C:\\tools\\pick.exe'])).toEqual({ picker: 'pick.exe', args: 0 })
+  })
+})
+
+describe('a failed tool hook', () => {
+  test('the answer says what failed and why, as the engine gave it', () => {
+    expect(failureText('record_decision', { kind: 'throw', message: 'EACCES: permission denied, open /work/orch/agreed-decisions.md' })).toBe('record_decision failed: EACCES: permission denied, open /work/orch/agreed-decisions.md')
+    expect(failureText('launch_worker guard', { kind: 'throw', message: 'the hooks worker ended' })).toBe('launch_worker guard failed: the hooks worker ended')
+  })
+
+  test('a timeout is said as one, with what the last call rejected with when there is something', () => {
+    expect(failureText('queue_task', { kind: 'timeout' })).toBe('queue_task failed: timed out')
+    expect(failureText('queue_task', { kind: 'timeout', message: 'fs.write refused' })).toBe('queue_task failed: timed out; fs.write refused')
+  })
+
+  test('no reason from the engine is said, never a bare "failed"', () => {
+    expect(failureText('open_point', undefined)).toBe('open_point failed: the engine gave no reason')
+    expect(failureText('open_point', { kind: 'throw', message: '  ' })).toBe('open_point failed: the engine gave no reason')
+    expect(failureText('open_point', { kind: 'throw', message: 42 })).toBe('open_point failed: the engine gave no reason')
+  })
+
+  test('the message is one line, redacted and cut', () => {
+    expect(failureText('read_result', { kind: 'throw', message: 'first line\n  second line' })).toBe('read_result failed: first line second line')
+    expect(failureText('read_result', { kind: 'throw', message: `fetch https://${USER_PA55}@host.example/x refused` })).toBe(`read_result failed: fetch https://${REDACTED}@host.example/x refused`)
+    expect(failureText('read_result', { kind: 'throw', message: 'x'.repeat(900) })).toBe(`read_result failed: ${'x'.repeat(FAILURE_MAX_MESSAGE)}`)
   })
 })
 

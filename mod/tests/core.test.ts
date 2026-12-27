@@ -1440,7 +1440,8 @@ describe('panel layout', () => {
       expectHung(`  < ${'## feature/x...origin/feature/x '.repeat(10)}`, 56)
     })
 
-    test('a log line that fits is unchanged byte for byte, and the first line of a wrapped one is as before; wrapText without a hang is as before', () => {
+    // 2.0 s with three files run at once, 5.0 to 10.5 s in a full run of the suite, every file at once: over the kit's default of 5000 ms.
+    test('a log line that fits is unchanged byte for byte, and the first line of a wrapped one is as before; wrapText without a hang is as before', { timeoutMs: 30_000 }, () => {
       for (const line of ['> Bash git status -sb', '  < ## develop', '  < ', 'Reading the suite files.', `> ${'a'.repeat(22)}`, '  < ok'])
         expect(wrapLogLine(line, 24)).toEqual(wrapBefore(line, 24))
       expect(wrapLogLine('> Bash git status -sb', 116)).toEqual(['> Bash git status -sb'])

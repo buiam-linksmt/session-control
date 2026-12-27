@@ -11,7 +11,7 @@
 import type { FsStat, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
 import type { SessionEntry } from '../types'
-import type { LaunchArgs, LaunchFacts, LaunchInput, ProcFact, ProcFacts } from './core'
+import type { Devcontainer, LaunchArgs, LaunchFacts, LaunchInput, ProcFact, ProcFacts } from './core'
 import type { HelperNote } from './host-helper'
 import type { UsageProbe } from './usage'
 import { posixHost } from './host-posix'
@@ -77,8 +77,11 @@ export type TreeProc = { pid: number; ppid: number; start: string; state: string
  */
 export type ProcTree = { root?: TreeProc; rootStartNow: string; descendants: TreeProc[]; ancestors: number[] }
 
-/** The process a stop is asked for: its pid and the start the Abort check proved. */
-export type StopTarget = { pid: number; start: string }
+/**
+ * The process a stop is asked for: its pid and the start the Abort check proved; and, for a worker inside a devcontainer
+ * (Linux), that devcontainer: its processes are listed and checked on the host and signalled inside its container.
+ */
+export type StopTarget = { pid: number; start: string; devcontainer?: Devcontainer }
 
 /**
  * Where a process of a stop stands: `gone` (the pid is gone, or has another start: another process), `exited` (Linux:
@@ -89,12 +92,13 @@ export type StopStatus = 'gone' | 'exited' | 'alive'
 /**
  * One step of a stop: a signal sent (Linux `TERM`, `KILL`; Windows `taskkill /T /F`) with its time in epoch
  * milliseconds and the exit code of the call; a check after it with the seconds waited; or a process not
- * signalled (`gone`: no longer the process listed, or a zombie; `own`: this session's process or one of its ancestors).
+ * signalled (`gone`: no longer the process listed, or a zombie; `own`: this session's process or one of its ancestors;
+ * `container`: a devcontainer worker's process whose running container was not found, so no signal could be sent).
  */
 export type StopStep =
   | { kind: 'signal'; pid: number; signal: string; atMs: number; exitCode: number }
   | { kind: 'check'; pid: number; atMs: number; status: StopStatus; waitedSec: number }
-  | { kind: 'skip'; pid: number; reason: 'gone' | 'own' }
+  | { kind: 'skip'; pid: number; reason: 'gone' | 'own' | 'container' }
 
 /**
  * What a stop did: the tree listed before the first signal, the steps in order, where each process of the tree stands
@@ -138,7 +142,11 @@ export type Host = {
   isDefaultConfigDir(dir: string, defaultDir: string): boolean
 
   // ---- processes
-  /** The process facts: claude processes, liveness proof of the asked pids, transcript ages (sessions files under `configDirs` too where the probe needs them). */
+  /**
+   * The process facts: claude processes, liveness proof of the asked pids, transcript ages (sessions files under
+   * `configDirs` too where the probe needs them: on Windows for every process; on Linux for a claude process whose cwd
+   * /proc does not give, one inside a container).
+   */
   probe(port: HostPort, entries: readonly SessionEntry[], configDirs?: readonly string[]): Promise<ProcFacts>
   /** The new worker a launch started, among the probe's facts; undefined while it has not appeared. */
   findNewWorker(port: HostPort, facts: ProcFacts, want: WorkerWant, known: ReadonlySet<number>, launchedAt: number): Promise<ProcFact | undefined>
@@ -220,6 +228,9 @@ export type Host = {
    * the start the listing found, so a pid reused meanwhile is never touched. The waits run inside the operation's own
    * processes, never on the engine's clock. Rejects when the tree cannot be listed or the stop cannot run (on Linux
    * also when the helper's stop failed: what it did is then told by the Abort check after it).
+   * A target with a `devcontainer` (Linux) is listed and checked the same way, on the host; each signal is sent inside
+   * its running container (`docker exec -u 0 <container id> kill -<SIGNAL> <pid inside>`). When no running container is
+   * found for it nothing is signalled: every process is answered as not signalled (`container`) and as it was listed.
    */
   stopProcessTree(port: HostPort, target: StopTarget, tree?: ProcTree): Promise<StopReport>
   /** Rotates the trace. */

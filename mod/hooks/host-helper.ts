@@ -17,7 +17,7 @@ import type { ProcFacts } from './core'
 import type { Host, HostPort, NewerFiles, Platform, ProcTree, RemoveOutcome, RotatePlan, StopReport, StopTarget, TailShape, TreeHashes, TreeSpec } from './host'
 import { isUsageCode, usageAnswer } from './usage'
 import type { UsageProbe } from './usage'
-import { NEWER_MAX, PANE_TAIL, STOP_TIMEOUT_MS, STOP_WAIT_SECONDS, TAIL_SHAPED_MAX_BYTES, parseStopOutput, stopTargets, unstoppable } from './host-shared'
+import { CONTAINER_STOP_TIMEOUT_MS, NEWER_MAX, PANE_TAIL, STOP_TIMEOUT_MS, STOP_WAIT_SECONDS, TAIL_SHAPED_MAX_BYTES, containerless, findContainer, noContainerText, parseStopOutput, stopTargets, unstoppable } from './host-shared'
 
 /** The helper's entry point under the plugin's directory. */
 export const HELPER_SCRIPT = 'helper/host.mjs'
@@ -55,7 +55,7 @@ export type HelperOp = 'probe' | 'writeAtomic' | 'renameOver' | 'removeFile' | '
 export type HelperStep = { op: Exclude<HelperOp, 'probe' | 'processTree' | 'stopProcesses' | 'probeUsage' | 'pause' | 'batch'> } & Record<string, unknown>
 
 /** What a helper call came to: its answer's fields, or the fixed code it failed with. */
-export type HelperAnswer = { ok: true; fields: Record<string, unknown> } | { ok: false; code: string; at?: number }
+export type HelperAnswer = { ok: true; fields: Record<string, unknown> } | { ok: false; code: string; at?: number; why?: string }
 
 /**
  * What the port is told: Node's detection, each time its outcome changes; and each helper call that failed, with the
@@ -95,6 +95,14 @@ export function nodeMajor(stdout: string): number | undefined {
 /** The code of a call `$.process.run` rejected: it ran too long, or it could not start. */
 export function rejectionCode(err: unknown): 'TIMEOUT' | 'SPAWN' {
   return /timed? ?out|timeout/i.test(err instanceof Error ? err.message : String(err)) ? 'TIMEOUT' : 'SPAWN'
+}
+
+/** How much of a rejection's own words a failed call's error carries. */
+export const WHY_MAX = 200
+
+/** What `$.process.run` rejected with, as one line: the engine's own words for a call that never ran or ran too long. */
+export function rejectionWhy(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, WHY_MAX)
 }
 
 /** Reads one helper answer: one JSON object on a stdout that was not cut, `ok:true` with exit code 0, or `ok:false` with its code. */
@@ -215,7 +223,7 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
       const ran = await port.run([setup.node, setup.script, op], { stdin: JSON.stringify(request), timeoutMs }, isQuiet, { helper: op, ...shown })
       return readAnswer(ran)
     } catch (err) {
-      return { ok: false, code: rejectionCode(err) }
+      return { ok: false, code: rejectionCode(err), why: rejectionWhy(err) }
     }
   }
 
@@ -229,7 +237,7 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
   /**
    * An operation through the helper: Node first (NodeMissingError without it), then one call. `use` reads the answer's
    * fields (undefined: not the answer expected); a call that failed is told to the port and answered by `onFailure`
-   * with its code. `timeoutMs` bounds the call (CALL_TIMEOUT_MS unless given).
+   * with its code and, for a call the engine rejected, `: ` and the engine's words (else an empty text). `timeoutMs` bounds the call (CALL_TIMEOUT_MS unless given).
    */
   async function through<T>(
     port: HostPort,
@@ -238,13 +246,15 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
     isQuiet: boolean,
     shown: Record<string, unknown>,
     use: (fields: Record<string, unknown>) => T | undefined,
-    onFailure: (code: string) => T,
+    onFailure: (code: string, why: string) => T,
     timeoutMs = CALL_TIMEOUT_MS,
   ): Promise<T> {
     await requireNode(port)
     const answer = await call(port, op, request, isQuiet, shown, timeoutMs)
     const value = answer.ok ? use(answer.fields) : undefined
-    return value !== undefined ? value : onFailure(failed(port, op, answer, isQuiet))
+    if (value !== undefined) return value
+    const why = answer.ok || answer.why === undefined || answer.why === '' ? '' : `: ${answer.why}`
+    return onFailure(failed(port, op, answer, isQuiet), why)
   }
 
   /** One of the adapter's own operations, run only once Node is found. */
@@ -255,9 +265,13 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
       return work(port, ...args)
     }
 
-  /** Linux: the helper's probe of /proc. A call that failed is an error: read as no process at all it would mark every worker dead. */
-  async function helperProbe(port: HostPort, entries: readonly SessionEntry[]): Promise<ProcFacts> {
-    const args = probeArgs(entries)
+  /**
+   * Linux: the helper's probe of /proc; `configDirs` go to it as `c:<dir>` arguments, the config dirs whose sessions
+   * files say the cwd of a claude process /proc gives none for (one inside a container). A call that failed is an
+   * error: read as no process at all it would mark every worker dead.
+   */
+  async function helperProbe(port: HostPort, entries: readonly SessionEntry[], configDirs: readonly string[] = []): Promise<ProcFacts> {
+    const args = [...probeArgs(entries), ...configDirs.map(dir => `c:${dir}`)]
     return through(
       port,
       'probe',
@@ -265,8 +279,8 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
       false,
       { args: args.length },
       fields => (typeof fields.out === 'string' ? parseProcFacts(fields.out) : undefined),
-      code => {
-        throw new Error(`the process probe failed (${code})`)
+      (code, why) => {
+        throw new Error(`the process probe failed (${code})${why}`)
       },
     )
   }
@@ -274,7 +288,9 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
   /**
    * Linux: the tree by the helper's processTree (unless `tree` is given), then the stop by its stopProcesses over that
    * listing. A listing that fails rejects: nothing was signalled. A stop that fails rejects too, and what it signalled
-   * before it failed is not in any record; the caller's Abort check afterwards says what is true.
+   * before it failed is not in any record; the caller's Abort check afterwards says what is true. A target with a
+   * devcontainer: its running container is looked for (findContainer) and its id goes with the stop, which then signals
+   * inside it; with no container found nothing is signalled (containerless).
    */
   async function helperStop(port: HostPort, target: StopTarget, tree?: ProcTree): Promise<StopReport> {
     await requireNode(port)
@@ -288,7 +304,14 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
     const early = unstoppable(listing, target)
     if (early !== undefined) return early
     const targets = stopTargets(listing)
-    const answer = await call(port, 'stopProcesses', { wait: STOP_WAIT_SECONDS, targets }, false, { pid: target.pid, targets: targets.length }, STOP_TIMEOUT_MS)
+    // A devcontainer worker: its signals go through its running container; without one nothing is signalled.
+    let inside: { container: string } | undefined
+    if (target.devcontainer !== undefined) {
+      const found = await findContainer(port, target.devcontainer)
+      if (found.id === undefined) return containerless(listing, `${noContainerText(target.devcontainer, found.why)}. No signal was sent: its processes can only be signalled inside it`)
+      inside = { container: found.id }
+    }
+    const answer = await call(port, 'stopProcesses', { wait: STOP_WAIT_SECONDS, targets, ...inside }, false, { pid: target.pid, targets: targets.length, ...(inside === undefined ? {} : { isContainer: true }) }, inside === undefined ? STOP_TIMEOUT_MS : CONTAINER_STOP_TIMEOUT_MS)
     if (answer.ok && typeof answer.fields.out === 'string') {
       const { isListed, ...done } = parseStopOutput(answer.fields.out, { tree: listing })
       return done
@@ -329,8 +352,8 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
         false,
         { path },
         fields => (typeof fields.written === 'boolean' ? fields.written : undefined),
-        code => {
-          throw new Error(`${path} could not be written (${code})`)
+        (code, why) => {
+          throw new Error(`${path} could not be written (${code})${why}`)
         },
       )
     },
@@ -343,8 +366,8 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
         false,
         { path },
         () => true as const,
-        code => {
-          throw new Error(`${path} could not be replaced (${code})`)
+        (code, why) => {
+          throw new Error(`${path} could not be replaced (${code})${why}`)
         },
       )
     },
@@ -455,8 +478,8 @@ export function withHelper(base: Platform, setup: HelperSetup): Host {
         true,
         { path: plan.path },
         fields => (typeof fields.rotated === 'boolean' ? true : undefined),
-        code => {
-          throw new Error(`the trace could not be rotated (${code})`)
+        (code, why) => {
+          throw new Error(`the trace could not be rotated (${code})${why}`)
         },
       )
     },

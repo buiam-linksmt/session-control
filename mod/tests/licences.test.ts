@@ -33,6 +33,7 @@ import { HOME, OPTIONS, ORCH, POWERSHELL, REGISTRY, RUNS, WIN_ENV, WIN_ORCH, WIN
 import type { World } from './mock-world'
 import { startOrch } from './notice-kit'
 import { USAGE_FIXTURES } from './usage-fixtures'
+import { windowsTest } from './windows-host'
 
 const tool = (name: string) => `mcp__session-control__${name}`
 const CLAUDE = `${HOME}/.claude`
@@ -635,7 +636,7 @@ function winWorld(on: On, env: Record<string, string> = {}) {
 const WIN_OPTIONS = { orchestratorDir: WIN_ORCH, registryPath: '~/.claude/headless-sessions.json', licenceDirs: 'D:\\Lic\\Extra, d:/lic/extra/, C:\\w\\home\\.claude\\Second' }
 
 describe('list_licences on Windows', () => {
-  test('a licence holds both files as regular files: directories, a link to a folder and a broken link are no licence; a link to a regular file counts', { options: { ...WIN_OPTIONS, licenceDirs: '' } }, async ($, on) => {
+  windowsTest('a licence holds both files as regular files: directories, a link to a folder and a broken link are no licence; a link to a regular file counts', { options: { ...WIN_OPTIONS, licenceDirs: '' } }, async ($, on) => {
     const w = winWorld(on)
     w.files.set(`${WIN_ORCH}/CLAUDE.md`, '# Role: Session Orchestrator\n')
     w.files.set(WIN_REGISTRY, '[]\n')
@@ -665,7 +666,7 @@ describe('list_licences on Windows', () => {
     expectNoIdentity(text)
   })
 
-  test('registry config_dir paths are matched normalised in both separators and without case; a trailing separator and .\\ dropped', { options: { ...WIN_OPTIONS, licenceDirs: '' } }, async ($, on) => {
+  windowsTest('registry config_dir paths are matched normalised in both separators and without case; a trailing separator and .\\ dropped', { options: { ...WIN_OPTIONS, licenceDirs: '' } }, async ($, on) => {
     const w = winWorld(on)
     w.files.set(`${WIN_ORCH}/CLAUDE.md`, '# Role: Session Orchestrator\n')
     const entries = ['c:\\w\\home\\.claude\\.\\second\\\\', 'C:/w/home/.claude//Second/./', 'C:\\w\\home\\.claude\\other'].map((configDir, n) => ({ title: `w${n}`, session_id: `6000000${n}-aaaa-4bbb-8ccc-00000000000${n}`, config_dir: configDir, cwd: 'C:/w/work', reported: true }))
@@ -695,7 +696,7 @@ describe('the process probe on Windows', () => {
   }
   const HEADLESS = '"C:\\Users\\u\\.local\\bin\\claude.exe" -p --model haiku'
 
-  test("it also looks for sessions files under the orchestrator's own config dir and each discovered licence, so an orphan under one of them shows its cwd and config dir", { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest("it also looks for sessions files under the orchestrator's own config dir and each discovered licence, so an orphan under one of them shows its cwd and config dir", { options: WIN_OPTIONS }, async ($, on) => {
     const w = winWorld(on, { CLAUDE_CONFIG_DIR: 'C:\\w\\own' })
     seedLicences(w)
     // What PROBE_PS1 prints for a headless claude whose sessions file it found under the licence Second.
@@ -712,7 +713,7 @@ describe('the process probe on Windows', () => {
     expect((await answerOf($, 'list_licences')).split('\n')[0]).toContain('(directory scan fresh;')
   })
 
-  test('a claude process whose command line cannot be read is no orphan row; the debug trace counts such processes each time the count changes', { options: { ...WIN_OPTIONS, debug: true } }, async ($, on) => {
+  windowsTest('a claude process whose command line cannot be read is no orphan row; the debug trace counts such processes each time the count changes', { options: { ...WIN_OPTIONS, debug: true } }, async ($, on) => {
     const w = winWorld(on)
     seedLicences(w)
     const unreadable = 'P\t4343\tclaude\t9\t\t\t\r\n'

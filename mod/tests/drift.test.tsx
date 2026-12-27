@@ -15,6 +15,7 @@ import { NOW_MS } from './fixtures'
 import { OPTIONS, ORCH, POWERSHELL, WIN_ENV, WIN_ORCH, mockWorld, startWinOrch, winBase, winFiles, winGiven as given } from './mock-world'
 import type { World } from './mock-world'
 import { echoPrompt, noticeLines, poll, seedOrch, startOrch, storeOf, toastsOf, userPrompt } from './notice-kit'
+import { windowsTest } from './windows-host'
 
 const SOURCE = '/w/src/mod'
 const LOADED = '/w/loaded'
@@ -232,7 +233,7 @@ describe('the drift band on the mock world', () => {
     expect(checks(world)).toBe(2)
   })
 
-  test('notices off: the band still shows; no toast, no notice line, nothing stored', { options: { ...SOURCE_OPTIONS, notices: 'off' } }, async ($, on) => {
+  test('notices off: the band still shows; no toast, no notice line, nothing stored', { options: { ...SOURCE_OPTIONS, notices: 'off', instructionGate: false } }, async ($, on) => {
     const world = mockWorld(on, { env: FAST })
     const store = storeOf(on)
     echoPrompt(on)
@@ -325,7 +326,7 @@ function winWorld(on: On) {
 }
 
 describe('the drift band on a Windows machine', () => {
-  test('through the helper over C:/ paths: one changed file shows the band and one toast; a match takes it away', { options: { orchestratorDir: WIN_ORCH, registryPath: '~/.claude/headless-sessions.json', modSource: WIN_SOURCE, pollSeconds: 10 }, ...LONG }, async ($, on) => {
+  windowsTest('through the helper over C:/ paths: one changed file shows the band and one toast; a match takes it away', { options: { orchestratorDir: WIN_ORCH, registryPath: '~/.claude/headless-sessions.json', modSource: WIN_SOURCE, pollSeconds: 10 }, ...LONG }, async ($, on) => {
     const w = winWorld(on)
     storeOf(on)
     engineBand(on)

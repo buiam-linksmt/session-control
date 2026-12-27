@@ -79,6 +79,18 @@
       "description": "Comma separated absolute folders whose direct children are locks (a folder with a pid, owner or holder file, a *.pid or *.lock file; plain or JSON with a pid field). A lock whose holder pid is no longer alive is told once by the lock-holder notice; the mod never touches a lock. Empty: off.",
       "default": ""
     },
+    "instructionGate": {
+      "type": "boolean",
+      "title": "Instruction gate",
+      "description": "Check what an edit adds to the orchestrator's instruction corpus (its CLAUDE.md, the model matrix, the user-level CLAUDE.md, the memory notes, the Standing decisions) with one model call per changed file: text that restates, contradicts or is overtaken by a rule already there is refused, and gate_override lets a finding judged wrong pass once with a reason. Every decision goes to gate-log.jsonl in the orchestrator directory. Off: no check, no gate_override tool.",
+      "default": true
+    },
+    "instructionGateModel": {
+      "type": "string",
+      "title": "Instruction gate model",
+      "description": "The model the instruction gate asks, an alias or a full id. Empty: claude-sonnet-5-6.",
+      "default": "claude-sonnet-5-6"
+    },
     "licenceDirs": {
       "type": "string",
       "title": "Licence folders",

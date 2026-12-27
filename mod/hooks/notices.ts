@@ -27,6 +27,8 @@ export type NoticeKind =
   | 'mod-drift'
   | 'secret-in-result'
   | 'finished-open'
+  | 'instruction-gate'
+  | 'gate-override'
 
 /** One notice: its kind, its message (one line) and the trace's fields (ids, counts and switches only, never free text). */
 export type Notice = { kind: NoticeKind; message: string; fields: Record<string, string | number | boolean> }

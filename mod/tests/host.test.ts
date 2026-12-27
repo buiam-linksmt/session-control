@@ -18,6 +18,7 @@ import { localDate } from '../hooks/store'
 import { checkInTable, helperAnswer, taskkillInTable, treeInTable } from './fake-helper'
 import type { ProcTable } from './fake-helper'
 import { NOW_MS, worldPath } from './fixtures'
+import { hostTest } from './windows-host'
 
 type Ran = { exitCode: number; stdout: string; stderr: string; isStdoutTruncated: boolean; isStderrTruncated: boolean }
 
@@ -497,7 +498,7 @@ describe('write-side tools through the plugin, on both platforms', () => {
     const get = (m: Machine, path: string) => m.files.get(keyOf(path))
     const result = (cost: number, ms: number) => JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'done', total_cost_usd: cost, duration_ms: ms })
 
-    test(`${p.name}: retire_workers deletes the run files of a clean session it removes, in the runs directory and named by no other entry, and keeps cost and duration in the cleared log`, { options }, async ($, on) => {
+    hostTest(p.name === 'Windows')(`${p.name}: retire_workers deletes the run files of a clean session it removes, in the runs directory and named by no other entry, and keeps cost and duration in the cleared log`, { options }, async ($, on) => {
       const m = machine(p.env)
       boot(on, m)
       const entries = [
@@ -522,7 +523,7 @@ describe('write-side tools through the plugin, on both platforms', () => {
       expect(JSON.parse(get(m, reg) ?? '[]')).toEqual([entries[1]])
     })
 
-    test(`${p.name}: a reviewed retire deletes the run files too; a kept close leaves every file`, { options }, async ($, on) => {
+    hostTest(p.name === 'Windows')(`${p.name}: a reviewed retire deletes the run files too; a kept close leaves every file`, { options }, async ($, on) => {
       const m = machine(p.env)
       boot(on, m)
       const entries = [
@@ -542,7 +543,7 @@ describe('write-side tools through the plugin, on both platforms', () => {
       expect(JSON.parse(get(m, reg) ?? '[]')).toEqual([{ ...entries[1], reported: true, keep: true }])
     })
 
-    test(`${p.name}, helper auto: a retire deletes only regular files directly in the runs folder: a .. path, an absolute outside path, a symlinked folder, a symlinked file, a subfolder, a directory, a shared file and a non-clean outcome leave every file where it is, and are named`, { options }, async ($, on) => {
+    hostTest(p.name === 'Windows')(`${p.name}, helper auto: a retire deletes only regular files directly in the runs folder: a .. path, an absolute outside path, a symlinked folder, a symlinked file, a subfolder, a directory, a shared file and a non-clean outcome leave every file where it is, and are named`, { options }, async ($, on) => {
       const m = machine(p.env)
       boot(on, m)
       const out = `${p.root}/outside`
@@ -617,7 +618,7 @@ describe('write-side tools through the plugin, on both platforms', () => {
       expect(cleared).toEqual([NORMAL, DOTS, FOLDER, LINK, NESTED, SHARED])
     })
 
-    test(`${p.name}: archive_decisions moves a free section byte for byte under a dated header, leaves one summary line, backs the file up; refuses a named, a Standing and an unknown section`, { options }, async ($, on) => {
+    hostTest(p.name === 'Windows')(`${p.name}: archive_decisions moves a free section byte for byte under a dated header, leaves one summary line, backs the file up; refuses a named, a Standing and an unknown section`, { options }, async ($, on) => {
       const m = machine(p.env)
       boot(on, m)
       const decisions = [

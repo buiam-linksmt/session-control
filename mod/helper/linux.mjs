@@ -1,10 +1,20 @@
 // The process probe on Linux: /proc read directly, printed in the line format parseProcFacts in hooks/core.ts reads
-// (PROBE_PS1 of hooks/host-windows.ts prints the same lines on Windows):
+// (PROBE_PS1 of hooks/host-windows.ts prints the P, A and T lines on Windows):
 //   P <pid> <comm> <elapsedSec> <cwd> <CLAUDE_CONFIG_DIR> <cmdline>   each process named claude
-//   A <pid> <comm> <statStart> <fileProcStart> <fileSessionId>        each asked pid that exists
+//   N <pid> <innermost pid>                                            each of them whose innermost pid is not its pid
+//   A <pid> <comm> <statStart> <fileProcStart> <fileSessionId> <state> each asked pid that exists
 //   T <sid> <mtimeEpochSec>                                            newest transcript of an asked session
+// The innermost pid of a process is the last number of the `NSpid:` line of its /proc/<pid>/status: the pid it has
+// inside its own pid namespace (a process inside a container); the pid itself when the line is missing or has one
+// number. The engine inside a container names its sessions file by that pid, so the sessions file of a pid is
+// <config dir>/sessions/<innermost pid>.json.
 // Of a process's environment only CLAUDE_CONFIG_DIR is taken, in memory; the rest is never kept, returned or logged.
-// Of a sessions file only procStart and sessionId are taken.
+// Of a sessions file only procStart and sessionId are taken; and, for a claude process whose cwd link cannot be read
+// (another user's; one inside a container under another uid) or whose innermost pid is not its pid, cwd: such a
+// process gets its config dir, and its cwd when /proc gave none, from the first candidate config dir (the `c:<dir>`
+// arguments, then the dirs of the `pid:` arguments) whose sessions file of its innermost pid has a procStart equal to
+// its own start and a cwd. With no such file the cwd stays empty and the config dir is the one of its environment; for
+// a process whose innermost pid is not its pid that one is a path inside its container, so its config dir is then empty.
 
 import * as fs from 'node:fs'
 
@@ -45,6 +55,32 @@ function procState(pid) {
   return at < 0 ? '' : (stat.slice(at + 2).split(' ')[0] ?? '')
 }
 
+/**
+ * The pids a /proc/<pid>/status text names on its `NSpid:` line, as strings of digits: the pid in each pid namespace
+ * the process is in, this machine's first, its innermost last. `pid` alone when the text is missing, has no such line,
+ * or the line holds anything that is no pid.
+ */
+export function nsPidsOf(status, pid) {
+  const own = [String(pid)]
+  const line = status === undefined ? undefined : /^NSpid:[ \t]*(.*)$/m.exec(status)?.[1]
+  if (line === undefined) return own
+  const numbers = line.trim().split(/\s+/)
+  return numbers.every(one => /^[0-9]+$/.test(one) && Number(one) > 0) ? numbers : own
+}
+
+/**
+ * The innermost pid a /proc/<pid>/status text names: the last number of its `NSpid:` line; `pid` itself, as a string
+ * of digits, when the line is missing or has one number.
+ */
+export function innermostOf(status, pid) {
+  return nsPidsOf(status, pid).at(-1) ?? String(pid)
+}
+
+/** The innermost pid of a pid (innermostOf of its status file). */
+function innermost(pid) {
+  return innermostOf(readText(`${PROC}/${pid}/status`), pid)
+}
+
 /** The comm of a pid without its newline (`read -r` also drops blanks at both ends), or undefined. */
 function comm(pid) {
   const text = readText(`${PROC}/${pid}/comm`)
@@ -83,8 +119,51 @@ function sessionFields(file) {
   }
 }
 
-/** The P lines: each process named claude, in the order a /proc/[0-9]* glob lists them. */
-function claudeLines() {
+/**
+ * The cwd a sessions file records for the process started at `ticks`: its `cwd` when the file's procStart is that
+ * start and the cwd is a non-empty string (tabs and line breaks as blanks, as the P line needs); undefined for any
+ * other file. Of the file only procStart and cwd are read here.
+ */
+function sessionCwd(file, ticks) {
+  const text = readText(file)
+  if (text === undefined || ticks === '') return undefined
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    if (jqRaw(parsed.procStart) !== ticks || typeof parsed.cwd !== 'string' || parsed.cwd === '') return undefined
+    return parsed.cwd.replace(/[\0\t\n]/g, ' ')
+  } catch {
+    return undefined
+  }
+}
+
+/** The config dir of a `pid:<pid>|<config dir>` argument (what follows a second `|` is not part of it). */
+function pidArgDir(arg) {
+  const rest = arg.slice('pid:'.length)
+  const cut = rest.indexOf('|')
+  const after = cut < 0 ? rest : rest.slice(cut + 1)
+  return after.includes('|') ? after.slice(0, after.indexOf('|')) : after
+}
+
+/**
+ * The candidate config dirs of the arguments, each once: the `c:<dir>` ones first, then the dirs of the `pid:` ones;
+ * an empty one and the `~` that stands for none are left out.
+ */
+function candidateDirs(args) {
+  const dirs = []
+  const add = dir => {
+    if (dir !== '' && dir !== '~' && !dirs.includes(dir)) dirs.push(dir)
+  }
+  for (const arg of args) if (arg.startsWith('c:')) add(arg.slice('c:'.length))
+  for (const arg of args) if (arg.startsWith('pid:')) add(pidArgDir(arg))
+  return dirs
+}
+
+/**
+ * The P lines: each process named claude, in the order a /proc/[0-9]* glob lists them, each followed by its N line
+ * when its innermost pid is not its pid. `dirs` are the candidate config dirs for a process whose cwd cannot be read.
+ */
+function claudeLines(dirs) {
   const uptime = readText(`${PROC}/uptime`)
   const up = uptime === undefined ? undefined : Number.parseInt(uptime.split('.')[0], 10)
   let names
@@ -107,18 +186,31 @@ function claudeLines() {
     }
     const ticks = startTicks(pid)
     const elapsed = ticks !== '' && up !== undefined && Number.isFinite(up) ? String(up - Math.floor(Number(ticks) / CLK_TCK)) : ''
-    lines.push(`P\t${pid}\tclaude\t${elapsed}\t${cwd}\t${configDir(pid)}\t${cmdline}\n`)
+    const inner = innermost(pid)
+    // The CLAUDE_CONFIG_DIR of a process inside a pid namespace is a path of its container, never one of this machine.
+    let config = inner === pid ? configDir(pid) : ''
+    if (cwd === '' || inner !== pid) {
+      // Its cwd link cannot be read, or it runs inside a container: the sessions file its own engine wrote says both.
+      for (const dir of dirs) {
+        const found = sessionCwd(`${dir}/sessions/${inner}.json`, ticks)
+        if (found === undefined) continue
+        if (cwd === '') cwd = found
+        config = dir
+        break
+      }
+    }
+    lines.push(`P\t${pid}\tclaude\t${elapsed}\t${cwd}\t${config}\t${cmdline}\n`)
+    if (inner !== pid) lines.push(`N\t${pid}\t${inner}\n`)
   }
   return lines
 }
 
-/** The A line of a `pid:<pid>|<config dir>` argument whose pid exists. */
+/** The A line of a `pid:<pid>|<config dir>` argument whose pid exists: its sessions file is the one of its innermost pid. */
 function proofLine(arg) {
   const rest = arg.slice('pid:'.length)
   const cut = rest.indexOf('|')
   const pid = cut < 0 ? rest : rest.slice(0, cut)
-  const after = cut < 0 ? rest : rest.slice(cut + 1)
-  const dir = after.includes('|') ? after.slice(0, after.indexOf('|')) : after
+  const dir = pidArgDir(arg)
   // A registry pid is a number; anything else (self, ..) is never looked up.
   if (!/^[0-9]+$/.test(pid)) return undefined
   try {
@@ -127,7 +219,7 @@ function proofLine(arg) {
     return undefined
   }
   const ticks = startTicks(pid)
-  const file = sessionFields(`${dir}/sessions/${pid}.json`)
+  const file = sessionFields(`${dir}/sessions/${innermost(pid)}.json`)
   return `A\t${pid}\t${comm(pid) ?? ''}\t${ticks}\t${file.procStart}\t${file.sessionId}\t${procState(pid)}\n`
 }
 
@@ -157,10 +249,10 @@ function transcriptLine(arg) {
   return newest === undefined ? undefined : `T\t${sid}\t${newest / 1_000_000_000n}\n`
 }
 
-/** `{args}`, the arguments probeArgs gives the probe: `{out}`, the probe's lines. */
+/** `{args}`, the arguments probeArgs gives the probe (and `c:<config dir>` ones): `{out}`, the probe's lines. */
 export function probe(request) {
   const args = Array.isArray(request.args) ? request.args.filter(arg => typeof arg === 'string') : []
-  const lines = claudeLines()
+  const lines = claudeLines(candidateDirs(args))
   for (const arg of args) {
     const line = arg.startsWith('pid:') ? proofLine(arg) : arg.startsWith('t:') ? transcriptLine(arg) : undefined
     if (line !== undefined) lines.push(line)

@@ -42,6 +42,11 @@ export type ProcFact = {
   cwd: string
   configDir: string
   cmdline: string
+  /**
+   * Linux: the pid the process has in its innermost pid namespace (the last number of its `NSpid:` line), when that is
+   * not `pid`: a process inside a container, whose engine names its sessions file by it. Absent for a host process.
+   */
+  nsPid?: number
 }
 
 export type ProcFacts = {
@@ -80,9 +85,13 @@ export function probeArgs(entries: readonly SessionEntry[]): string[] {
   return args
 }
 
-/** Parses the probe's stdout; unknown or short lines are skipped. */
+/**
+ * Parses the probe's stdout; unknown or short lines are skipped. An `N <pid> <innermost pid>` line (the Linux probe, for
+ * a claude process inside a pid namespace) puts the innermost pid on that process's fact as `nsPid`.
+ */
 export function parseProcFacts(stdout: string): ProcFacts {
   const facts: ProcFacts = { claude: [], pidComm: new Map(), pidProof: new Map(), transcriptMtime: new Map() }
+  const inner = new Map<number, number>()
   for (const line of stdout.split('\n')) {
     const cols = line.split('\t')
     const tag = cols[0]
@@ -107,9 +116,29 @@ export function parseProcFacts(stdout: string): ProcFacts {
     } else if (tag === 'T' && cols.length >= 3) {
       const mtime = Number(cols[2])
       if (cols[1] && Number.isFinite(mtime)) facts.transcriptMtime.set(cols[1], mtime)
+    } else if (tag === 'N' && cols.length >= 3) {
+      const pid = Number(cols[1])
+      const nsPid = Number(cols[2])
+      if (Number.isInteger(pid) && Number.isSafeInteger(nsPid) && nsPid > 0 && nsPid !== pid && /^[0-9]+$/.test(cols[2] ?? '')) inner.set(pid, nsPid)
     }
   }
+  // An N line names a claude process by its pid, wherever it stands among the lines.
+  for (const fact of facts.claude) {
+    const nsPid = inner.get(fact.pid)
+    if (nsPid !== undefined) fact.nsPid = nsPid
+  }
   return facts
+}
+
+/** The pid a process's sessions file is named by: its innermost pid when the probe read one (ProcFact.nsPid), else its pid. */
+export function sessionsPid(proc: { pid: number; nsPid?: number }): number {
+  return proc.nsPid ?? proc.pid
+}
+
+/** The same for a registry entry: its `ns_pid` when it records one, else its `pid`; undefined without a pid. */
+export function entrySessionsPid(entry: SessionEntry): number | undefined {
+  if (typeof entry.pid !== 'number') return undefined
+  return typeof entry.ns_pid === 'number' && Number.isSafeInteger(entry.ns_pid) && entry.ns_pid > 0 ? entry.ns_pid : entry.pid
 }
 
 /** Whether a command line is a headless worker (`claude -p` / `--print`). */
@@ -170,7 +199,9 @@ export function isE2eRunDir(cwd: string, temp: TempPlaces = LINUX_TEMP): boolean
  * Whether the entry's recorded pid is its live claude process: the Abort check,
  * `<config_dir>/sessions/<pid>.json` (sessionId, procStart) against /proc/<pid>/stat
  * field 22. `comm` is never the proof (it can be a version string). Without a
- * sessions file the pid is unverifiable and counts as not alive.
+ * sessions file the pid is unverifiable and counts as not alive. A process inside a
+ * container has its sessions file under its innermost pid: the probe reads that one
+ * for the A line of the host pid, so the check is the same.
  */
 export function isPidAlive(entry: SessionEntry, facts: ProcFacts): boolean {
   if (typeof entry.pid !== 'number') return false
@@ -723,6 +754,9 @@ export const TOAST_TITLES = {
   'mod-drift': 'Mod out of date',
   'secret-in-result': 'Secret in a result',
   'finished-open': 'Finished session open',
+  // The instruction gate's two (gate.ts).
+  'instruction-gate': 'Instruction gate',
+  'gate-override': 'Gate override',
   // The one summary toast of the notices past the toast cap of a refresh.
   moreNotices: 'More notices',
 } as const satisfies Record<
@@ -742,6 +776,8 @@ export const TOAST_TITLES = {
   | 'registry-unreadable'
   | 'mod-drift'
   | 'secret-in-result'
+  | 'instruction-gate'
+  | 'gate-override'
   | 'moreNotices',
   string
 >
@@ -1023,7 +1059,7 @@ export type MergeResult =
 /**
  * Merges a completion into the registry text IN PLACE: the entry with that
  * session id keeps every field it has (the licence daemon's `resume` object
- * among them), loses `pid`, gains `reported: false`, `outcome` and `ended_at`
+ * among them), loses `pid` (and `ns_pid`), gains `reported: false`, `outcome` and `ended_at`
  * (`endedSec`, the harvest time in epoch seconds). Every other
  * entry is left as parsed. Refuses when the entry is gone or no longer has a
  * pid (someone else already harvested it).
@@ -1043,6 +1079,7 @@ export function mergeCompletion(registryText: string, sessionId: string, outcome
   if (entry === undefined) return { changed: false, reason: `no entry for ${sessionId}` }
   if (typeof entry.pid !== 'number') return { changed: false, reason: `${sessionId} already harvested` }
   delete entry.pid
+  delete entry.ns_pid
   entry.reported = false
   entry.outcome = { kind: outcome.kind, summary: outcome.summary, ...(outcome.costUsd === undefined ? {} : { costUsd: outcome.costUsd }) }
   entry.ended_at = endedSec
@@ -1091,12 +1128,21 @@ export type LaunchArgs = {
   resume_sid?: string
   /** Bash background time limit for the worker, in minutes (default 180, 5 to 600). */
   timeout_minutes?: number
+  /**
+   * A launch inside a running devcontainer (Linux host only), given together or not at all: the host path of the
+   * workspace folder the container was started for, and of the devcontainer configuration file it was started with.
+   */
+  devcontainer_workspace?: string
+  devcontainer_config?: string
 }
+
+/** The devcontainer a worker runs in, as its registry entry records it (`devcontainer`): the two paths of the launch. */
+export type Devcontainer = { workspace: string; config: string }
 
 /**
  * What launch_worker is given: LaunchArgs with every field optional, and the prompt as text instead of a file. A
- * resume fills `dir`, `model`, `effort` and `title` from its registry entry (fillFromEntry); the mod writes an inline
- * prompt, or a prompt it extends, to a file of its own (composePrompt) and launches with that path.
+ * resume fills `dir`, `model`, `effort`, `title` and the devcontainer from its registry entry (fillFromEntry); the mod
+ * writes an inline prompt, or a prompt it extends, to a file of its own (composePrompt) and launches with that path.
  */
 export type LaunchInput = Partial<LaunchArgs> & {
   /** The prompt as text; exactly one of `prompt` and `prompt_file`. */
@@ -1207,6 +1253,19 @@ export const LAUNCH_SCHEMA = {
       description:
         'The name of the session (letters, digits, dots, dashes and underscores, starting with a letter or a digit), passed with -n and kept across resumes: for a session reused across units of work, the name of its folder. Refused while another session of that name runs in the same folder. Absent: a fresh launch gets a generated worker name and a resume keeps its entry\'s name.',
     },
+    devcontainer_workspace: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 4096,
+      description:
+        'Runs the worker inside a running devcontainer (devcontainer exec; Linux host only): the absolute host path of the workspace folder the container was started for. Given together with devcontainer_config or not at all. dir is then that folder or one under it, mounted at the same path inside; a fresh launch needs config_dir, the host licence directory the container mounts as its own config directory, and the licence picker is not run. Refused while no container runs for the two paths. A resume of a worker launched this way runs in the same devcontainer without it.',
+    },
+    devcontainer_config: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 4096,
+      description: 'The absolute host path of the devcontainer configuration file the container was started with (devcontainer up --config). Given together with devcontainer_workspace or not at all.',
+    },
   },
 } as const
 
@@ -1264,7 +1323,9 @@ export function promptSourceRefusal(input: LaunchInput): string | undefined {
 
 /**
  * A resume's missing dir, model, effort and title taken from its registry entry (its cwd, model, effort, title); a
- * value given wins. A fresh launch, or a resume of an id no entry has, comes back as given (checkLaunch refuses it).
+ * value given wins. An entry that records a devcontainer gives the resume its two devcontainer paths when neither is
+ * given, so it runs in the same devcontainer (devcontainerRefusal refuses other paths, or one alone). A fresh launch,
+ * or a resume of an id no entry has, comes back as given (checkLaunch refuses it).
  */
 export function fillFromEntry(input: LaunchInput, entries: readonly SessionEntry[]): LaunchInput {
   if (input.resume_sid === undefined) return input
@@ -1276,7 +1337,101 @@ export function fillFromEntry(input: LaunchInput, entries: readonly SessionEntry
   if (filled.model === undefined && own(entry.model) !== undefined) filled.model = own(entry.model)
   if (filled.effort === undefined && own(entry.effort) !== undefined) filled.effort = own(entry.effort)
   if (filled.title === undefined && own(entry.title) !== undefined) filled.title = own(entry.title)
+  const container = entryDevcontainer(entry)
+  if (container !== undefined && filled.devcontainer_workspace === undefined && filled.devcontainer_config === undefined) {
+    filled.devcontainer_workspace = container.workspace
+    filled.devcontainer_config = container.config
+  }
   return filled
+}
+
+/** The devcontainer a registry entry records (`devcontainer: { workspace, config }`, both non-empty strings); undefined without one. */
+export function entryDevcontainer(entry: SessionEntry): Devcontainer | undefined {
+  const value = entry.devcontainer as { workspace?: unknown; config?: unknown } | null | undefined
+  if (value === null || typeof value !== 'object') return undefined
+  const { workspace, config } = value
+  return typeof workspace === 'string' && workspace !== '' && typeof config === 'string' && config !== '' ? { workspace, config } : undefined
+}
+
+/** The devcontainer of a launch: its two paths when both are given as non-empty strings; undefined for a launch on the host. */
+export function launchDevcontainer(args: { devcontainer_workspace?: unknown; devcontainer_config?: unknown }): Devcontainer | undefined {
+  const { devcontainer_workspace: workspace, devcontainer_config: config } = args
+  return typeof workspace === 'string' && workspace !== '' && typeof config === 'string' && config !== '' ? { workspace, config } : undefined
+}
+
+/** The folders of an absolute POSIX path, a doubled slash, a trailing one and a `.` left out. */
+const pathParts = (path: string) => path.split('/').filter(part => part !== '' && part !== '.')
+
+/** Whether `dir` is `root` or a folder under it, as absolute POSIX paths: a `..` in either is never under anything. */
+function isAtOrUnder(dir: string, root: string): boolean {
+  const [inner, outer] = [pathParts(dir), pathParts(root)]
+  if (inner.includes('..') || outer.includes('..')) return false
+  return outer.length <= inner.length && outer.every((part, at) => inner[at] === part)
+}
+
+/** Whether two absolute POSIX paths are the same as written (pathParts): no link is followed. */
+const isSamePath = (a: string, b: string) => pathParts(a).join('/') === pathParts(b).join('/')
+
+/**
+ * Why a launch's devcontainer parameters are refused, before anything runs; undefined when none is given or they pass.
+ * `input` is the launch after fillFromEntry (a resume's dir and devcontainer from its entry); `entry` the registry
+ * entry a resume names, when there is one.
+ *   - on native Windows the two parameters are refused: the option is the Linux host's;
+ *   - they come together, each an absolute path;
+ *   - a resume of an entry that records a devcontainer runs in that one: other paths are refused (an entry that
+ *     records none, launched on the host, takes the paths given and runs in that devcontainer from then on);
+ *   - `dir` is the workspace folder or a folder under it (the container mounts the workspace at the same path);
+ *   - a fresh launch needs `config_dir`: the host licence directory the container mounts as its own.
+ */
+export function devcontainerRefusal(input: LaunchInput, entry: SessionEntry | undefined, isWindows: boolean): string | undefined {
+  const { devcontainer_workspace: workspace, devcontainer_config: config } = input
+  if (workspace === undefined && config === undefined) return undefined
+  const end = '; nothing was launched'
+  if (isWindows) return `refused: devcontainer_workspace and devcontainer_config start a worker inside a devcontainer on a Linux host only; on Windows a worker runs on the host: leave both out${end}`
+  if (workspace === undefined || config === undefined) {
+    return `refused: devcontainer_workspace and devcontainer_config are given together or not at all; ${workspace === undefined ? 'devcontainer_workspace' : 'devcontainer_config'} is missing${end}`
+  }
+  for (const [name, value] of [['devcontainer_workspace', workspace], ['devcontainer_config', config]] as const) {
+    if (typeof value !== 'string' || !value.startsWith('/') || /[\0\n]/.test(value)) return `refused: ${name} must be an absolute path on this host${end}`
+  }
+  const recorded = entry === undefined ? undefined : entryDevcontainer(entry)
+  if (recorded !== undefined && (!isSamePath(recorded.workspace, workspace) || !isSamePath(recorded.config, config))) {
+    return `refused: a resume runs in its entry's own devcontainer (workspace ${recorded.workspace}, config ${recorded.config}), not another one: leave devcontainer_workspace and devcontainer_config out${end}`
+  }
+  if (typeof input.dir === 'string' && input.dir.startsWith('/') && !isAtOrUnder(input.dir, workspace)) {
+    return `refused: dir ${input.dir} is not the devcontainer workspace ${workspace} or a folder under it: the container mounts the workspace at the same path, and the worker's dir must be there inside${end}`
+  }
+  if (input.resume_sid === undefined && input.config_dir === undefined) {
+    return `refused: a launch inside a devcontainer needs config_dir, the host licence directory the container mounts as its own config directory (list_licences names the licences); the licence picker is not run for it${end}`
+  }
+  return undefined
+}
+
+/**
+ * The config dirs the Linux probe takes as `c:<dir>` arguments: those of the devcontainer launches in flight (`launching`)
+ * and of every registry entry that records a devcontainer, each once. Under them the probe looks for the sessions file
+ * that says the cwd of a claude process inside a container. None for a registry and launches of host workers alone:
+ * their probe is asked exactly what it was.
+ */
+export function containerProbeDirs(entries: readonly SessionEntry[], launching: readonly string[] = []): string[] {
+  const recorded = entries.filter(one => entryDevcontainer(one) !== undefined).map(one => one.config_dir)
+  return [...new Set([...launching, ...recorded].filter((dir): dir is string => typeof dir === 'string' && dir !== ''))]
+}
+
+/** `docker ps` for the running container of a devcontainer: its id alone, found by the two labels `devcontainer up` sets. */
+export function containerPsArgv(container: Devcontainer): string[] {
+  return ['docker', 'ps', '-q', '--filter', `label=devcontainer.local_folder=${container.workspace}`, '--filter', `label=devcontainer.config_file=${container.config}`]
+}
+
+/** The id `docker ps -q` printed first (12 to 64 hex digits); undefined when it printed none, or anything else. */
+export function containerIdOf(stdout: string): string | undefined {
+  const first = stdout.split('\n').map(line => line.trim()).find(line => line !== '')
+  return first !== undefined && /^[0-9a-f]{12,64}$/.test(first) ? first : undefined
+}
+
+/** The command that starts the container of a devcontainer, as a refusal names it. */
+export function devcontainerUpText(container: Devcontainer): string {
+  return `devcontainer up --workspace-folder ${shq(container.workspace)} --config ${shq(container.config)}`
 }
 
 /** Which of dir, model, effort and title a resume took from its entry, in that order. */
@@ -1454,7 +1609,7 @@ export function runsSession(cmdline: string, sessionId: string): boolean {
 
 /**
  * The pid of a live claude process that holds a session: it was started to run it (runsSession), or the sessions file
- * read for it names it (`sidOfPid`: the session id of `<config dir>/sessions/<pid>.json`). A process that only
+ * read for it names it (`sidOfPid`: the session id of `<config dir>/sessions/<pid>.json`, by its innermost pid when it has one). A process that only
  * mentions the id, in its prompt for instance, holds nothing. Undefined when none does.
  */
 export function sessionHolderPid(claude: readonly ProcFact[], sidOfPid: ReadonlyMap<number, string>, sessionId: string): number | undefined {
@@ -1505,7 +1660,8 @@ export function launchName(title: string, nowMs: number, entries: readonly Sessi
  * The argv the launch runs: result and error go to files the caller names (never inside the repo). A worker that
  * inherits the machine's default configuration (`isConfigInherited`) gets no CLAUDE_CONFIG_DIR: Claude Code then
  * reads its global config where it always does (~/.claude.json), not inside the config directory. Every worker gets
- * its session name (`-n`) and WORKER_SETTINGS (`--settings`), a resume too.
+ * its session name (`-n`) and WORKER_SETTINGS (`--settings`), a resume too. A launch with the two devcontainer paths
+ * runs the worker inside that devcontainer instead (devcontainerScript).
  */
 export function buildLaunchArgv(
   args: LaunchArgs,
@@ -1515,6 +1671,8 @@ export function buildLaunchArgv(
 ): string[] {
   const resume = verdict.resumeSid ? ` --resume ${shq(verdict.resumeSid)}` : ''
   const err = errFile === undefined ? '' : ` 2> ${shq(errFile)}`
+  const container = launchDevcontainer(args)
+  if (container !== undefined) return ['sh', '-c', devcontainerScript(args, container, { resume, name: verdict.name }, resultFile, err)]
   const config = verdict.isConfigInherited === true ? '' : `CLAUDE_CONFIG_DIR=${shq(verdict.configDir)} `
   const script =
     `cd ${shq(args.dir)} && ${config}CLAUDE_CODE_EFFORT_LEVEL=${shq(args.effort)} ` +
@@ -1522,6 +1680,43 @@ export function buildLaunchArgv(
     `--dangerously-skip-permissions --output-format json ` +
     `-- "$(cat ${shq(args.prompt_file)})" > ${shq(resultFile)}${err}`
   return ['sh', '-c', script]
+}
+
+/** The least seconds the `timeout` inside a devcontainer gives a worker, and how long before the launch's own limit it ends it. */
+export const DEVCONTAINER_TIMEOUT_MIN_SEC = 240
+export const DEVCONTAINER_TIMEOUT_LEAD_SEC = 60
+
+/**
+ * The seconds the `timeout` inside the devcontainer gives the worker: the launch's time limit (launchTimeoutMs) less
+ * DEVCONTAINER_TIMEOUT_LEAD_SEC, at least DEVCONTAINER_TIMEOUT_MIN_SEC. The limit of the host's background task ends
+ * only the host-side `devcontainer exec` process and leaves the process inside running, so this one ends the worker.
+ */
+export function devcontainerTimeoutSec(args: LaunchArgs): number {
+  return Math.max(DEVCONTAINER_TIMEOUT_MIN_SEC, Math.round(launchTimeoutMs(args) / 1000) - DEVCONTAINER_TIMEOUT_LEAD_SEC)
+}
+
+/**
+ * The launch's script for a worker inside a running devcontainer:
+ *   cd <dir> && devcontainer exec --workspace-folder <workspace> --config <config> sh -c <inner> < <prompt_file> > <resultFile> 2> <errFile>
+ * with <inner>, one quoted argument:
+ *   cd <dir> && CLAUDE_CODE_EFFORT_LEVEL=<effort> exec timeout --signal=TERM --kill-after=30s <seconds>s claude -p --model <model> [--resume <sid>] -n <name> --settings <WORKER_SETTINGS> --dangerously-skip-permissions --output-format json
+ * The two things this form rests on, each in this one place:
+ *   - the prompt reaches `claude -p` on standard input: `devcontainer exec` hands the redirected prompt file on to the
+ *     command inside (the file's host path does not exist there, so there is no `-- "$(cat ...)"`);
+ *   - `timeout` inside ends the worker at its limit (devcontainerTimeoutSec): ending the host-side process does not.
+ * No CLAUDE_CONFIG_DIR inside: the container defines its own (its mount of the host's config directory). Result and
+ * errors are the host-side process's own output, redirected to host files as for a launch on the host.
+ */
+function devcontainerScript(args: LaunchArgs, container: Devcontainer, worker: { resume: string; name: string }, resultFile: string, err: string): string {
+  const inner =
+    `cd ${shq(args.dir)} && CLAUDE_CODE_EFFORT_LEVEL=${shq(args.effort)} ` +
+    `exec timeout --signal=TERM --kill-after=30s ${devcontainerTimeoutSec(args)}s ` +
+    `claude -p --model ${shq(args.model)}${worker.resume} -n ${shq(worker.name)} --settings ${shq(WORKER_SETTINGS)} ` +
+    `--dangerously-skip-permissions --output-format json`
+  return (
+    `cd ${shq(args.dir)} && devcontainer exec --workspace-folder ${shq(container.workspace)} --config ${shq(container.config)} ` +
+    `sh -c ${shq(inner)} < ${shq(args.prompt_file)} > ${shq(resultFile)}${err}`
+  )
 }
 
 /**
@@ -1640,7 +1835,9 @@ export function pidFromFile(text: string): number | undefined {
  * socket of the earlier run is not kept. `started_at` is `startedSec`, when the launch started this run (epoch seconds).
  * `prompt` names the prompt file the mod wrote for the run and the decisions section it appended, when it did: the
  * entry then records `prompt_file` (deleted with the run's other files at a clean retire) and `section`. Without a
- * `pid` (a worker registered from its result file, registerFinished) the entry has none.
+ * `pid` (a worker registered from its result file, registerFinished) the entry has none. `nsPid` is the pid the
+ * process has inside its pid namespace (ProcFact.nsPid), recorded as `ns_pid` beside `pid`, which stays the host's;
+ * a launch inside a devcontainer records its two paths as `devcontainer`.
  */
 export function newRegistryEntry(
   args: LaunchArgs,
@@ -1651,11 +1848,18 @@ export function newRegistryEntry(
   inbox: { name: string; socketPath?: string },
   startedSec: number,
   prompt: { promptFile?: string; section?: string } = {},
+  nsPid?: number,
 ): SessionEntry {
   const socket = inbox.socketPath !== undefined ? { socket_path: inbox.socketPath } : verdict.resumeSid ? { socket_path: null } : {}
+  const container = launchDevcontainer(args)
+  // The pid inside: beside every pid of a devcontainer worker (its own pid when the probe read no other), so a resume
+  // never keeps the one of the run before; for any other worker only when its process has one.
+  const inner = pid === undefined ? undefined : (nsPid ?? (container === undefined ? undefined : pid))
   return {
     title: args.title,
     ...(pid === undefined ? {} : { pid }),
+    ...(inner === undefined ? {} : { ns_pid: inner }),
+    ...(container === undefined ? {} : { devcontainer: container }),
     session_id: sessionId,
     name: inbox.name,
     ...socket,
@@ -1865,6 +2069,7 @@ export function registerFinished(text: string, entry: SessionEntry, mode: 'new' 
   const ended = (one: unknown) => {
     const rec = one as Rec
     delete rec.pid
+    delete rec.ns_pid
     rec.reported = false
     if (finished === undefined) return
     const { outcome } = finished

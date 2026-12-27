@@ -7,7 +7,7 @@
 // Every answer is bounded.
 
 import type { SessionEntry, SessionRow, SessionRowStatus, SessionSnapshot } from '../types'
-import { classifyResult, elapsedSeconds, formatAge, formatHeader, formatRow, groupLabel, isGeneratedName, paneWidths, projectOf, queueGroups, statusLabel, rowStatus, winPath, wrapLogLine, wrapText } from './core'
+import { classifyResult, elapsedSeconds, entryDevcontainer, formatAge, formatHeader, formatRow, groupLabel, isGeneratedName, paneWidths, projectOf, queueGroups, statusLabel, rowStatus, winPath, wrapLogLine, wrapText } from './core'
 import type { PresentedPoint, ProcFacts, QueuedTask, Workspace } from './core'
 import type { NewerFiles } from './host'
 import { REDACTED, redact } from './trace'
@@ -196,7 +196,7 @@ function heading(tool: string, entry: SessionEntry & { session_id: string }): st
 /** Whether the entry's recorded pid is its live process, said as a line. */
 function processLine(entry: SessionEntry, facts: ProcFacts): string {
   const status = rowStatus(entry, facts)
-  if (status === 'alive') return `process: alive, pid ${entry.pid}`
+  if (status === 'alive') return `process: alive, pid ${entry.pid}${entryDevcontainer(entry) === undefined ? '' : ' (on the host; it runs in a devcontainer)'}`
   if (typeof entry.pid === 'number') return `process: not alive (pid ${entry.pid} recorded, gone or another process now; the mod has not harvested its exit yet)`
   return 'process: not alive (no pid recorded: finished or never started)'
 }
@@ -220,16 +220,23 @@ export function rowEntries(rows: readonly SessionRow[], entries: readonly Sessio
   return rows.map(row => (row.status === 'orphan' ? undefined : row.sid !== undefined ? bySid.get(row.sid) : waiting.get(row.status)?.shift()))
 }
 
-/** What list_sessions and the full panel_snapshot show of a registry row: its session id, pid, cwd, config dir and outcome. */
-function entryFields(row: SessionRow, entry: SessionEntry): { sid: string; pid: string; cwd: string; configDir: string; outcome: string } {
+/**
+ * What list_sessions and the full panel_snapshot show of a registry row: its session id, pid, cwd, config dir and
+ * outcome; and `devcontainer`, the part a worker inside a devcontainer adds to its row (workspace and config, and its
+ * pid inside while it has one), '' for a worker on the host, whose row is as it was.
+ */
+function entryFields(row: SessionRow, entry: SessionEntry): { sid: string; pid: string; cwd: string; configDir: string; outcome: string; devcontainer: string } {
   const outcome = entry.outcome as { kind?: unknown; summary?: unknown } | undefined
   const field = (value: unknown) => (typeof value === 'string' && value !== '' ? oneLine(value, 300) : '-')
+  const container = entryDevcontainer(entry)
+  const inner = typeof entry.pid === 'number' && typeof entry.ns_pid === 'number' && entry.ns_pid !== entry.pid ? ` (pid ${entry.ns_pid} inside)` : ''
   return {
     sid: row.sid === undefined ? '-' : shownSessionId(row.sid),
     pid: String(row.pid ?? '-'),
     cwd: field(entry.cwd),
     configDir: oneLine(row.configDir, 300),
     outcome: outcome === undefined ? '-' : `${String(outcome.kind)}${typeof outcome.summary === 'string' ? ` (${oneLine(outcome.summary, 200)})` : ''}`,
+    devcontainer: container === undefined ? '' : ` | devcontainer workspace ${oneLine(container.workspace, 300)}, config ${oneLine(container.config, 300)}${inner}`,
   }
 }
 
@@ -271,7 +278,7 @@ export function listSessionsText(rows: readonly SessionRow[], entries: readonly 
         `elapsed ${elapsed}`,
         `model ${oneLine(row.model, 40)}/${oneLine(row.effort, 20)}`,
         `cwd ${fields.cwd}`,
-        `config_dir ${fields.configDir}`,
+        `config_dir ${fields.configDir}${fields.devcontainer}`,
         `outcome ${fields.outcome}`,
         `cost ${money(row.costUsd)}`,
         ...(entry.keep === true ? ['keep'] : []),
@@ -620,7 +627,7 @@ export function panelSnapshotText(input: {
     out.push(`  ${formatRow(row, width - 2, widths, clock)}`)
     if (input.full === undefined || input.full.entries === null) return
     const fields = entryFields(row, owners[index] ?? {})
-    wrapText(`session_id ${fields.sid} | pid ${fields.pid} | cwd ${fields.cwd} | config_dir ${fields.configDir} | outcome ${fields.outcome}`, width - 4).forEach(text => out.push(`    ${text}`))
+    wrapText(`session_id ${fields.sid} | pid ${fields.pid} | cwd ${fields.cwd} | config_dir ${fields.configDir}${fields.devcontainer} | outcome ${fields.outcome}`, width - 4).forEach(text => out.push(`    ${text}`))
   })
   if (rows.length > MAX_ROWS) out.push(`  (${rows.length - MAX_ROWS} more rows not shown)`)
   if (input.log !== null) {

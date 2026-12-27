@@ -98,6 +98,11 @@ export type SimProc = {
   msysDir?: string
   /** A process even taskkill /F cannot end (access denied: exit 1). */
   isUnkillable?: boolean
+  /**
+   * Linux: a process inside a container, with the pid it has there (the last number of its NSpid line). The host user
+   * cannot signal it: only a signal sent inside its container reaches it (a stop with `container`).
+   */
+  nsPid?: number
 }
 /**
  * Windows: the folder of an MSYS process table TREE_PS1 reads (Git's usr/bin), and whether its ps.exe fails, or does
@@ -105,7 +110,14 @@ export type SimProc = {
  */
 export type MsysTable = { dir: string; isUnreadable?: boolean; ps?: 'garbage' | 'hang' }
 /** `msys`, Windows: the MSYS process table, or the tables, TREE_PS1 reads, in the order it reads them. */
-export type ProcTable = { procs: Map<number, SimProc>; own: number[]; signals: { pid: number; signal: string }[]; nowMs: number; msys?: MsysTable | MsysTable[] }
+export type ProcTable = {
+  procs: Map<number, SimProc>
+  own: number[]
+  /** Every signal sent; one sent inside a container (docker exec ... kill) names that container and the pid it was sent to there. */
+  signals: { pid: number; signal: string; inside?: { container: string; pid: number } }[]
+  nowMs: number
+  msys?: MsysTable | MsysTable[]
+}
 
 /**
  * The helper's processTree lines over the table (TREE_PS1's list prints the same): R or N, the G lines, the D lines
@@ -154,17 +166,22 @@ export function treeInTable(table: ProcTable, pid: number, start: string, isWind
 
 const sameIn = (table: ProcTable, pid: number, start: string) => table.procs.get(pid)?.start === start
 
-/** One signal over the table: TERM ends a process that is not stubborn, KILL ends any. Answers kill's exit code. */
-export function signalInTable(table: ProcTable, pid: number, signal: 'TERM' | 'KILL'): number {
-  table.signals.push({ pid, signal })
+/**
+ * One signal over the table: TERM ends a process that is not stubborn, KILL ends any. Answers kill's exit code. With
+ * `container` the signal is sent inside that container, to the pid the process has there; without it a process inside a
+ * container is out of reach (exit 1, as kill answers the host user).
+ */
+export function signalInTable(table: ProcTable, pid: number, signal: 'TERM' | 'KILL', container?: string): number {
   const one = table.procs.get(pid)
+  table.signals.push({ pid, signal, ...(container === undefined ? {} : { inside: { container, pid: one?.nsPid ?? pid } }) })
   if (one === undefined) return 1
+  if (one.nsPid !== undefined && container === undefined) return 1
   if (signal === 'KILL' || one.isStubborn !== true) table.procs.delete(pid)
   return 0
 }
 
-/** The helper's stopProcesses lines over the table: the root, then the descendants still there; then F lines. */
-export function stopInTable(table: ProcTable, wait: number, targets: readonly string[]): string {
+/** The helper's stopProcesses lines over the table: the root, then the descendants still there; then F lines. `container`: the request's, when it has one. */
+export function stopInTable(table: ProcTable, wait: number, targets: readonly string[], container?: string): string {
   const parsed = targets.map(one => ({ pid: Number(one.split(':')[0]), start: one.split(':')[1] ?? '' }))
   const lines: string[] = []
   const tick = () => (table.nowMs += 7)
@@ -173,7 +190,7 @@ export function stopInTable(table: ProcTable, wait: number, targets: readonly st
     for (const one of members) {
       if (table.own.includes(one.pid)) lines.push(`X\t${one.pid}\town`)
       else if (sameIn(table, one.pid, one.start)) {
-        lines.push(`S\t${one.pid}\tTERM\t${tick()}\t${signalInTable(table, one.pid, 'TERM')}`)
+        lines.push(`S\t${one.pid}\tTERM\t${tick()}\t${signalInTable(table, one.pid, 'TERM', container)}`)
         live.push(one)
       } else lines.push(`X\t${one.pid}\tgone`)
     }
@@ -182,7 +199,7 @@ export function stopInTable(table: ProcTable, wait: number, targets: readonly st
     const rest = live.filter(one => sameIn(table, one.pid, one.start))
     for (const one of live) lines.push(`C\t${one.pid}\t${tick()}\t${rest.includes(one) ? 'alive' : 'gone'}\t${waited}`)
     if (rest.length === 0) return
-    for (const one of rest) lines.push(`S\t${one.pid}\tKILL\t${tick()}\t${signalInTable(table, one.pid, 'KILL')}`)
+    for (const one of rest) lines.push(`S\t${one.pid}\tKILL\t${tick()}\t${signalInTable(table, one.pid, 'KILL', container)}`)
     for (const one of rest) lines.push(`C\t${one.pid}\t${tick()}\t${sameIn(table, one.pid, one.start) ? 'alive' : 'gone'}\t0`)
   }
   const [root, ...descendants] = parsed
@@ -230,7 +247,7 @@ export function helperAnswer(
   // The wait (Windows): a whole number of ms up to 10000, answered at once here; the caller's machine counts it.
   if (op === 'pause') return Number.isSafeInteger(request.ms) && Number(request.ms) >= 0 && Number(request.ms) <= 10_000 ? { ok: true } : fail('BAD_REQUEST')
   if (op === 'processTree' && table !== undefined) return { ok: true, out: treeInTable(table, Number(request.pid), String(request.start)) }
-  if (op === 'stopProcesses' && table !== undefined) return { ok: true, out: stopInTable(table, Number(request.wait), request.targets as string[]) }
+  if (op === 'stopProcesses' && table !== undefined) return { ok: true, out: stopInTable(table, Number(request.wait), request.targets as string[], typeof request.container === 'string' ? request.container : undefined) }
   if (op === 'writeAtomic') {
     if (request.expected !== undefined && files.get(path) !== request.expected) return { ok: true, written: false }
     files.set(path, String(request.text))

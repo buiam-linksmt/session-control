@@ -37,6 +37,7 @@ import {
   PANE_PROPS,
   POWERSHELL,
   PROMPT_HARVEST_SEC,
+  WRITE_FAILS,
   QUEUE,
   QUEUE_TEXT,
   REGISTRY_READS,
@@ -51,6 +52,7 @@ import {
 } from './hooks-kit'
 import type { World } from './hooks-kit'
 import { echoPrompt } from './notice-kit'
+import { hostTest } from './windows-host'
 
 describe('scope', () => {
   test('a no-op outside the orchestrator dir', { options: OPTIONS }, async ($, on) => {
@@ -80,7 +82,10 @@ describe('tool surface', () => {
     // The first six as they were; later tools come after them.
     expect(w.tools.slice(0, 6).map(tool => tool.name)).toEqual(['launch_worker', 'acknowledge_workers', 'retire_workers', 'open_point', 'queue_task', 'record_decision'])
     // The whole tool surface in one pin: it moves only on purpose (each past move and its old value is in git log).
-    expect(fingerprint(JSON.stringify(w.tools))).toBe('20944:abdf5a33')
+    expect(fingerprint(JSON.stringify(w.tools.filter(tool => tool.name !== 'gate_override')))).toBe('22090:65ab71db')
+    // With the instruction gate's tool, registered last.
+    expect(w.tools.at(-1)?.name).toBe('gate_override')
+    expect(fingerprint(JSON.stringify(w.tools))).toBe('22841:3c2adcf7')
   })
 
   test('the open_point and queue_task descriptions say the list action does not redact', { options: OPTIONS }, async ($, on) => {
@@ -352,7 +357,7 @@ describe('launch_worker', () => {
         ['a refusal (another plugin withheld the result)', { deny: 'a plugin withheld the result' }, 'refused the launch (a plugin withheld the result)'],
         ['an error (an interruption)', { isError: true, result: 'Interrupted by user', text: 'Interrupted by user' }, 'answered the launch with an error (Interrupted by user)'],
       ] as const) {
-        test(`${host.name}, ${what} after the command ran: the one probe finds the worker by its name; registered, answered as started, with what the tool answered`, { options: host.options }, async ($, on) => {
+        hostTest(host.name === 'Windows')(`${host.name}, ${what} after the command ran: the one probe finds the worker by its name; registered, answered as started, with what the tool answered`, { options: host.options }, async ($, on) => {
           WORKER.bashAnswer = answer
           WORKER.isAnsweredAfterRun = true
           try {
@@ -396,7 +401,7 @@ describe('launch_worker', () => {
     ] as const
 
     for (const host of hosts) {
-      test(`${host.name}: a valid block is launched with the WARNING line; the old citation, a stray deletion, another class, a bad line and a decisions file not there or unreadable are refused and nothing runs`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: a valid block is launched with the WARNING line; the old citation, a stray deletion, another class, a bad line and a decisions file not there or unreadable are refused and nothing runs`, { options: host.options }, async ($, on) => {
         DECISIONS.text = BLOCK_DECISIONS
         try {
           const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, host.env)
@@ -658,7 +663,7 @@ describe('launch_worker', () => {
       ((await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'user' } } as never)).context ?? []).filter(line => String(line).startsWith('session-control completions: '))
 
     for (const host of hosts) {
-      test(`${host.name}: the poll that registers it does not judge it; it stays registered with its pid while it runs, no toast, no note; when it ends it is harvested once, with its outcome`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: the poll that registers it does not judge it; it stays registered with its pid while it runs, no toast, no note; when it ends it is harvested once, with its outcome`, { options: host.options }, async ($, on) => {
         REGISTRY_READS.isCurrent = true
         host.knobs.isWorkerHidden = true
         try {
@@ -724,8 +729,10 @@ describe('launch_worker', () => {
     ] as const
     const resultOf = (answer: string) => /Result: (\S+\.json)/.exec(answer)?.[1]
 
+    // In a full run of the suite, every file at once, this test took 4.2 to 5.0 s: the kit's default of 5000 ms failed it
+    // now and then, and its unfinished body then failed a later test of this file.
     for (const host of hosts) {
-      test(`${host.name}: the later launch's worker is registered once, for the later launch; the first launch never claims it and is dropped after its 10 minutes`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: the later launch's worker is registered once, for the later launch; the first launch never claims it and is dropped after its 10 minutes`, { options: host.options, timeoutMs: 20_000 }, async ($, on) => {
         REGISTRY_READS.isCurrent = true
         host.knobs.isWorkerHidden = true
         let release = () => {}
@@ -847,7 +854,7 @@ describe('launch_worker', () => {
         ended_at: endedSec,
       })
 
-      test(`${host.name}: its result file holds the session id: registered at once as a finished entry, harvested once, one completion note, sound and audited as any finished worker`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: its result file holds the session id: registered at once as a finished entry, harvested once, one completion note, sound and audited as any finished worker`, { options: host.options }, async ($, on) => {
         const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, host.env)
         echoPrompt(on)
         await boot($, host.dir)
@@ -896,7 +903,7 @@ describe('launch_worker', () => {
         ['a result file without a session id', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'PONG' })],
         ['a result file that is not JSON', '{"type":"result","is_error":false,"sess'],
       ] as const) {
-        test(`${host.name}: ${what}: not registered, the answer names both files and what the poll does; the poll registers it once a file holds the session id`, { options: host.options }, async ($, on) => {
+        hostTest(host.name === 'Windows')(`${host.name}: ${what}: not registered, the answer names both files and what the poll does; the poll registers it once a file holds the session id`, { options: host.options }, async ($, on) => {
           const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, host.env)
           await boot($, host.dir)
           MISSING.add(host.sessions)
@@ -1026,7 +1033,7 @@ describe('launch_worker', () => {
     }
 
     for (const host of hosts) {
-      test(`${host.name}: a slow harvest holds the task notification's prompt for its 3 s bound and no longer; the prompt goes on without the note, which rides on the next prompt`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: a slow harvest holds the task notification's prompt for its 3 s bound and no longer; the prompt goes on without the note, which rides on the next prompt`, { options: host.options }, async ($, on) => {
         const w = world(on, '/fixture/lic/a\n', true, ALIVE_RESULT, host.env)
         echoPrompt(on)
         await boot($, host.dir)
@@ -1104,7 +1111,7 @@ describe('launch_worker', () => {
     }
 
     for (const host of hosts) {
-      test(`${host.name}: a notification that names a launch of this load: its status goes to that worker alone`, { options: host.options }, async ($, on) => {
+      hostTest(host.name === 'Windows')(`${host.name}: a notification that names a launch of this load: its status goes to that worker alone`, { options: host.options }, async ($, on) => {
         REGISTRY_READS.isCurrent = true
         try {
           // The alive worker has no result written either: only the status tells the two apart.
@@ -1129,7 +1136,7 @@ describe('launch_worker', () => {
         ['a success', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'PONG', session_id: SID_NEW }), 'clean: PONG'],
         ['an error', JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: true, result: 'Stopped at the turn limit', session_id: SID_NEW }), 'error: Stopped at the turn limit'],
       ] as const) {
-        test(`${host.name}: a killed notification for a launch whose result file holds a finished run, ${what}: the run's outcome`, { options: host.options }, async ($, on) => {
+        hostTest(host.name === 'Windows')(`${host.name}: a killed notification for a launch whose result file holds a finished run, ${what}: the run's outcome`, { options: host.options }, async ($, on) => {
           REGISTRY_READS.isCurrent = true
           try {
             const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, host.env)
@@ -1264,6 +1271,21 @@ describe('launch_worker', () => {
     expect(JSON.parse(written?.text ?? '{}').points.some((p: { id: string }) => p.id === 'fresh')).toBe(true)
     const refused = await $.tool.call({ tool: 'mcp__session-control__open_point', action: 'close', id: 'nope', resolution: 'x' } as never)
     expect(JSON.stringify(refused)).toContain('no open point nope')
+  })
+
+  test('a helper tool whose hook throws answers with the reason, never a bare "failed"', { options: OPTIONS }, async ($, on) => {
+    world(on)
+    await boot($)
+    WRITE_FAILS.message = 'EACCES: permission denied, write refused'
+    try {
+      const out = await $.tool.call({ tool: 'mcp__session-control__open_point', action: 'add', id: 'fresh', title: 'T', detail: 'D', recommendation: 'R' } as never)
+      // The reason follows the tool's name: the engine's own words for the refused write.
+      expect(String(out.deny)).toStartWith('session-control: open_point failed: ')
+      expect(String(out.deny)).not.toBe('session-control: open_point failed: the engine gave no reason')
+      expect(String(out.deny).length).toBeGreaterThan('session-control: open_point failed: '.length + 5)
+    } finally {
+      WRITE_FAILS.message = undefined
+    }
   })
 
   test('open_point list and queue_task list read the helper files without a write, a backup or a refresh, and the panel shows the same points and tasks', { options: OPTIONS }, async ($, on) => {

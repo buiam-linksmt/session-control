@@ -7,7 +7,7 @@ import type { On, ProcessRunResult } from 'claude-code'
 
 import { parseProcFacts } from '../hooks/core'
 import type { HostPort, RotatePlan } from '../hooks/host'
-import { CALL_CODES, HELPER_MIN_NODE, HELPER_REDETECT_MS, NODE_REFUSAL, NODE_WARNING, appendText, newerAnswer, nodeMajor, readAnswer, rejectionCode, treeAnswer, withHelper } from '../hooks/host-helper'
+import { CALL_CODES, HELPER_MIN_NODE, HELPER_REDETECT_MS, NODE_REFUSAL, NODE_WARNING, appendText, newerAnswer, nodeMajor, readAnswer, rejectionCode, rejectionWhy, treeAnswer, withHelper, WHY_MAX } from '../hooks/host-helper'
 import { TAIL_SHAPED_MAX_BYTES } from '../hooks/host-shared'
 import type { HelperNote } from '../hooks/host-helper'
 import { posixHost } from '../hooks/host-posix'
@@ -150,6 +150,10 @@ describe('helper answers', () => {
     expect(rejectionCode(new Error('the command timed out after 10000 ms'))).toBe('TIMEOUT')
     expect(rejectionCode(new Error('spawn node ENOENT'))).toBe('SPAWN')
     expect(rejectionCode('not an error')).toBe('SPAWN')
+    // The engine's own words for a rejected call: one line, cut, whatever was thrown.
+    expect(rejectionWhy(new Error('spawn node\n  ENOENT'))).toBe('spawn node ENOENT')
+    expect(rejectionWhy('refused by a rule')).toBe('refused by a rule')
+    expect(rejectionWhy(new Error('x'.repeat(WHY_MAX + 50)))).toHaveLength(WHY_MAX)
     expect(CALL_CODES).toEqual(['SPAWN', 'TIMEOUT', 'BAD_JSON', 'TRUNCATED', 'BAD_ANSWER'])
   })
 
@@ -245,16 +249,18 @@ describe('withHelper on Linux', () => {
       sim.files.set('/m/runs/t.jsonl', 'a\nb\n')
       sim.files.set('/m/runs/trace.log', 'old\n')
       const isRenamed = name.includes('without the fields')
+      // A call the engine rejected says the engine's own words after its code; an answer that failed has none.
+      const why = answering === 'spawn' ? ': spawn /m/node/bin/node EACCES' : answering === 'timeout' ? ': the command timed out after 10000 ms' : ''
 
       // A probe that failed is an error: read as no process at all it would mark every worker dead.
-      expect(await outcome(host.probe(port, []))).toEqual({ rejected: `the process probe failed (${code})` })
-      expect(await outcome(host.writeAtomic(port, '/m/reg.json', '[1]\n', '[]\n'))).toEqual({ rejected: `/m/reg.json could not be written (${code})` })
-      expect(await outcome(host.renameOver(port, '/m/a.tmp', '/m/a'))).toEqual(isRenamed ? { value: undefined } : { rejected: `/m/a could not be replaced (${code})` })
+      expect(await outcome(host.probe(port, []))).toEqual({ rejected: `the process probe failed (${code})${why}` })
+      expect(await outcome(host.writeAtomic(port, '/m/reg.json', '[1]\n', '[]\n'))).toEqual({ rejected: `/m/reg.json could not be written (${code})${why}` })
+      expect(await outcome(host.renameOver(port, '/m/a.tmp', '/m/a'))).toEqual(isRenamed ? { value: undefined } : { rejected: `/m/a could not be replaced (${code})${why}` })
       expect(await host.removeFile(port, '/m/gone')).toBe(false)
       const codes: number[] = []
       expect(await host.append(port, '/m/runs/log.jsonl', ['x'], false, exit => codes.push(exit))).toBe(`/m/runs/log.jsonl cannot be appended to (${code})`)
       expect(await host.tail(port, '/m/runs/t.jsonl')).toBeUndefined()
-      expect(await outcome(host.rotate(port, PLAN))).toEqual({ rejected: `the trace could not be rotated (${code})` })
+      expect(await outcome(host.rotate(port, PLAN))).toEqual({ rejected: `the trace could not be rotated (${code})${why}` })
       expect(await host.rotateAndAppend(port, '/m/runs/trace.log', ['new'])).toBe(`/m/runs/trace.log cannot be appended to (${code})`)
 
       const ops = ['probe', 'writeAtomic', 'renameOver', 'removeFile', 'append', 'tail', 'rotate', 'batch']

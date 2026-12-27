@@ -4,6 +4,7 @@
 // inspection tools' answers do; a session id of the UUID form is shown as it is.
 
 import type { SessionEntry } from '../types'
+import { entryDevcontainer, entrySessionsPid } from './core'
 import type { ProcFacts } from './core'
 import type { StopReport, StopStatus, TreeProc } from './host'
 import { clean, shownName, shownSessionId } from './inspect'
@@ -31,12 +32,13 @@ export type AbortCheck = { isAlive: boolean; text: string }
  * The Abort check (CLAUDE.md step 6, isPidAlive of core.ts) of an entry against the probe's facts, in words: alive only
  * when the sessions file of the pid names the entry's session and its start is the process's own (Linux: procStart
  * equals field 22 of /proc/<pid>/stat; Windows: the file's startedAt falls in PROBE_PS1's window around the creation
- * time, which the probe answers as the creation time in both columns).
+ * time, which the probe answers as the creation time in both columns). The sessions file of a worker inside a container
+ * is the one of its pid inside (the entry's `ns_pid`); /proc is the host's, by the entry's `pid`.
  */
 export function abortCheck(entry: SessionEntry, facts: ProcFacts, isWindows: boolean): AbortCheck {
   const pid = entry.pid
   if (typeof pid !== 'number') return { isAlive: false, text: 'not alive: the entry records no pid' }
-  const file = `${typeof entry.config_dir === 'string' && entry.config_dir !== '' ? clean(entry.config_dir).replace(/\s+/g, ' ') : '<config_dir>'}/sessions/${pid}.json`
+  const file = `${typeof entry.config_dir === 'string' && entry.config_dir !== '' ? clean(entry.config_dir).replace(/\s+/g, ' ') : '<config_dir>'}/sessions/${entrySessionsPid(entry) ?? pid}.json`
   const proof = facts.pidProof.get(pid)
   if (proof === undefined) return { isAlive: false, text: isWindows ? `dead: no process has pid ${pid}` : `dead: pid ${pid} is gone (no /proc/${pid})` }
   const startName = isWindows ? 'its creation time' : `/proc/${pid}/stat field 22`
@@ -63,6 +65,13 @@ const named = (proc: TreeProc | undefined, pid: number) => (proc === undefined |
 /** A signal as the proof names it. */
 const signalName = (signal: string, pid: number) => (signal === 'TERM' || signal === 'KILL' ? `SIG${signal}` : signal.startsWith('taskkill') ? `taskkill /PID ${pid}${signal.slice('taskkill'.length)}` : oneLine(signal, 40))
 
+/** Why a process was not signalled, in words. */
+const SKIP_TEXT = {
+  own: "this session's own process or one of its ancestors",
+  gone: 'no longer the process listed (gone, its pid reused, or a zombie)',
+  container: 'the running container of its devcontainer was not found, so no signal could be sent to it',
+} as const
+
 /** Where a process stands, in words. */
 const statusText = (status: StopStatus) => (status === 'gone' ? 'gone' : status === 'exited' ? 'exited (a zombie: it runs nothing; its /proc entry stays until its parent reaps it)' : 'still alive')
 
@@ -88,6 +97,14 @@ export function stopProofText(proof: StopProof): string {
   const title = typeof entry.title === 'string' ? oneLine(entry.title, 120) : '(untitled)'
   const name = typeof entry.name === 'string' && entry.name !== '' ? `, name ${shownName(entry.name)}` : ''
   const lines = [`stop_worker: session ${shownSessionId(String(entry.session_id))} "${title}"${name}, pid ${pid}.`]
+  const container = entryDevcontainer(entry)
+  if (container !== undefined) {
+    const inner = entrySessionsPid(entry)
+    lines.push(
+      `It runs in a devcontainer (workspace ${oneLine(container.workspace, 200)}, config ${oneLine(container.config, 200)}): pid ${pid} is its pid on the host${inner === undefined || inner === pid ? '' : `, ${inner} inside the container`}. ` +
+        'The tree is listed and every check is made on the host; each signal is sent inside its container (docker exec -u 0 <container id> kill).',
+    )
+  }
   if (proof.reason !== undefined && proof.reason.trim() !== '') lines.push(`Reason given: ${oneLine(proof.reason, 500)}`)
   lines.push(`Abort check before: ${before.text}.`)
   const tree = report?.tree
@@ -102,7 +119,7 @@ export function stopProofText(proof: StopProof): string {
     for (const step of steps) {
       if (step.kind === 'signal') lines.push(`- ${iso(step.atMs)} ${signalName(step.signal, step.pid)} to ${named(byPid.get(step.pid), step.pid)}: exit code ${step.exitCode}${step.exitCode === 0 ? '' : ' (not delivered, or refused)'}`)
       else if (step.kind === 'check') lines.push(`- ${iso(step.atMs)} re-check of ${step.pid} after ${step.waitedSec} s: ${statusText(step.status)}`)
-      else lines.push(`- not signalled: ${named(byPid.get(step.pid), step.pid)}: ${step.reason === 'own' ? "this session's own process or one of its ancestors" : 'no longer the process listed (gone, its pid reused, or a zombie)'}`)
+      else lines.push(`- not signalled: ${named(byPid.get(step.pid), step.pid)}: ${SKIP_TEXT[step.reason]}`)
     }
   } else if (report !== undefined) lines.push('Signals: none were sent.')
   if (proof.failure !== undefined) lines.push(`The stop did not complete: ${oneLine(proof.failure, 300)}. What follows is what the checks found afterwards.`)

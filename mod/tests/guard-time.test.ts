@@ -12,7 +12,8 @@ const MB = 1_000_000
 /**
  * A pattern family's bound on one 1 MB line, and the whole guard's: generous, since the test kit runs files side by side
  * on a machine that may be busy (alone, the slowest family took 0.40 s and the whole guard 0.79 s in the engine; the
- * replaced patterns take minutes on such a line). A run over its bound is measured once more and the shorter counts.
+ * replaced patterns take minutes on such a line). A run over its bound is measured once more and judged by the
+ * machine's slowdown (`judged`).
  */
 const FAMILY_MS = 2000
 const GUARD_MS = 4000
@@ -22,10 +23,17 @@ const GUARD_MS = 4000
  */
 const QUOTE_MS = 2000
 /**
- * The time of a test that measures against `bound`: three times the bound, so a run over the bound is measured once more
- * within the test's time (the kit's default of 5000 ms is over before the second run of a 4000 ms bound can end).
+ * The largest slowdown of the machine a measurement is judged under (`judged`): in a full run of the suite, every file at
+ * once, these measurements took 3 to 7 times their time alone. Past it the machine is too loaded to judge and the bound
+ * stands at this multiple; a pattern whose work grows with the square of the line takes minutes on these inputs.
  */
-const retryTime = (bound: number) => ({ timeoutMs: 3 * bound })
+const SLOWDOWN_MAX = 10
+/**
+ * The time of a test that measures against `bound`: two runs at the largest slowdown judged and one more bound, so a run
+ * over the bound is measured once more within the test's time (the kit's default of 5000 ms is over before the second run
+ * of a 4000 ms bound can end). The kit reads it when the test ends: it stops no run.
+ */
+const retryTime = (bound: number) => ({ timeoutMs: (2 * SLOWDOWN_MAX + 1) * bound })
 /**
  * The whole guard's bound on the two 1 MB prompts of stray fence lines and describe blocks, each read three ways and one
  * building a refusal of 30000 lines: five times the slowest single run measured with the machine's load under 3 at its
@@ -117,18 +125,51 @@ const OPENERS: Readonly<Record<string, string>> = {
 
 const STANDING = { text: '## Standing\nzz. [signoff:delete-branch] x\n' }
 
-/** The milliseconds `run` takes on each shape's 1 MB line, those over `bound` only. */
+/** The line the reference work reads: 1 MB of a command the guard's patterns meet. */
+const REFERENCE_LINE = repeat('git push origin feature/x; ', MB)
+/** How often the reference work reads its line: about 60 ms alone, long enough to meet the load a measurement met. */
+const REFERENCE_ROUNDS = 12
+/**
+ * The reference work's time with this file run alone on a quiet machine (1-minute load 1.4 at the start): the slowest of
+ * twelve runs (55 to 73 ms), rounded up, so a machine as fast as that one is never read as slowed down.
+ */
+const REFERENCE_ALONE_MS = 75
+/** A fixed piece of the guard's kind of work, timed: a pattern read along a 1 MB line and a copy of the line, each round. */
+function referenceMs(): number {
+  const start = performance.now()
+  let seen = 0
+  for (let round = 0; round < REFERENCE_ROUNDS; round++) {
+    seen += (REFERENCE_LINE.match(/\bpush\b/g) ?? []).length
+    seen += `${REFERENCE_LINE} --force`.lastIndexOf('--force')
+  }
+  return seen > 0 ? performance.now() - start : 0
+}
+/** How many times slower than alone the machine does the reference work now: 1 at least, SLOWDOWN_MAX at most. */
+const slowdown = () => Math.min(SLOWDOWN_MAX, Math.max(1, referenceMs() / REFERENCE_ALONE_MS))
+/**
+ * The milliseconds of `measure` as its bound judges them. A run within `bound` counts as measured. A run over it is
+ * measured once more with the machine's slowdown read before and after, and the shorter run counts, divided by the larger
+ * slowdown: the time it takes on a machine as fast as this file run alone. Files of the suite running at once slow a run
+ * by a few times; a pattern whose work grows with the square of the line slows it by hundreds.
+ */
+function judged(measure: () => number, bound: number): number {
+  const first = measure()
+  if (first <= bound) return first
+  const before = slowdown()
+  const second = measure()
+  return Math.round(Math.min(first, second) / Math.max(before, slowdown()))
+}
+
+/** The milliseconds `run` takes on each shape's 1 MB line as `judged`, those over `bound` only. */
 function slowShapes(names: readonly string[], run: (line: string) => unknown, bound = FAMILY_MS): Record<string, number> {
   const slow: Record<string, number> = {}
   for (const name of names) {
     const line = (SHAPES[name] ?? (() => ''))(MB)
-    const measure = () => {
+    const ms = judged(() => {
       const start = performance.now()
       run(line)
       return Math.round(performance.now() - start)
-    }
-    const first = measure()
-    const ms = first > bound ? Math.min(first, measure()) : first
+    }, bound)
     if (ms > bound) slow[name] = ms
   }
   return slow
@@ -194,13 +235,11 @@ describe('the sign-off guard on 1 MB lines: each family of its patterns within t
       }
       const slow: Record<string, number> = {}
       for (const [run, read] of Object.entries(runs)) {
-        const measure = () => {
+        const ms = judged(() => {
           const start = performance.now()
           read(line)
           return Math.round(performance.now() - start)
-        }
-        const first = measure()
-        const ms = first > QUOTE_MS ? Math.min(first, measure()) : first
+        }, QUOTE_MS)
         if (ms > QUOTE_MS) slow[run] = ms
       }
       expect(slow).toEqual({})
@@ -252,15 +291,13 @@ const DESCRIBE_SHAPES: Readonly<Record<string, (n: number) => string>> = {
   'comment marks on a line': n => `${repeat('<!--', n)}\n${FENCE_MARKS}describe\nx\n${FENCE_MARKS}`,
 }
 
-/** The milliseconds the whole guard takes on a prompt, measured once more when over `bound`, the shorter counting. */
+/** The milliseconds the whole guard takes on a prompt, as `judged` against `bound`. */
 function guardMs(prompt: string, bound = GUARD_MS): number {
-  const measure = () => {
+  return judged(() => {
     const start = performance.now()
     signoffLint(`Do it.\n${prompt}\nReport.`, STANDING)
     return Math.round(performance.now() - start)
-  }
-  const first = measure()
-  return first > bound ? Math.min(first, measure()) : first
+  }, bound)
 }
 
 describe('the describe blocks on 1 MB prompts: the whole guard within the bound', () => {

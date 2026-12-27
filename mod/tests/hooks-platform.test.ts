@@ -34,6 +34,7 @@ import {
   world,
 } from './hooks-kit'
 import type { World } from './hooks-kit'
+import { windowsTest } from './windows-host'
 
 describe('platform', () => {
   const args = { dir: '/work/new', prompt_file: '/work/new/prompt.md', model: 'opus', effort: 'high', title: 'new' }
@@ -138,7 +139,7 @@ describe('platform', () => {
   const WIN_REGISTRY = `C:${REGISTRY_PATH}`
   const WIN_RUNS = `C:${RUNS}`
 
-  test('Windows, the trace on: a poll tick with a failing probe writes its lines through the helper', { options: { ...WIN_OPTIONS, debug: true } }, async ($, on) => {
+  windowsTest('Windows, the trace on: a poll tick with a failing probe writes its lines through the helper', { options: { ...WIN_OPTIONS, debug: true } }, async ($, on) => {
     const w = winWorld(on)
     await boot($, `C:${ORCH_DIR}`)
     const trace = `${WIN_RUNS}/trace.log`
@@ -166,7 +167,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: a probe that fails is an error on the panel, and no worker is taken for dead', { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest('Windows: a probe that fails is an error on the panel, and no worker is taken for dead', { options: WIN_OPTIONS }, async ($, on) => {
     WINDOWS.isProbeBroken = true
     try {
       const w = winWorld(on)
@@ -192,7 +193,7 @@ describe('platform', () => {
   const WIN_HOME_CLAUDE = 'C:/fixture/home/.claude'
   const NO_PICKER = { ...WIN_OPTIONS, licencePickCommand: '' }
 
-  test('Windows: the waits between the discovery checks are the helper\'s pause, never the engine\'s clock; a worker not seen in 30 s is answered as started, and the poll registers it when it shows', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: the waits between the discovery checks are the helper\'s pause, never the engine\'s clock; a worker not seen in 30 s is answered as started, and the poll registers it when it shows', { options: NO_PICKER }, async ($, on) => {
     WINDOWS.isWorkerHidden = true
     try {
       const w = winWorld(on, '')
@@ -230,7 +231,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: an orchestrator with its own CLAUDE_CONFIG_DIR: no variable on the line, its dir in native form in the registry', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: an orchestrator with its own CLAUDE_CONFIG_DIR: no variable on the line, its dir in native form in the registry', { options: NO_PICKER }, async ($, on) => {
     WINDOWS.workerConfigDir = 'C:\\fixture\\lic\\a'
     try {
       const w = world(on, '', true, REGISTRY_TEXT, { ...WINDOWS_ENV, CLAUDE_CONFIG_DIR: 'C:\\fixture\\lic\\a\\' })
@@ -244,7 +245,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: without a Bash tool (Git Bash not found) the refusal says how to give the engine Git Bash', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: without a Bash tool (Git Bash not found) the refusal says how to give the engine Git Bash', { options: NO_PICKER }, async ($, on) => {
     WORKER.isBashMissing = true
     try {
       const w = winWorld(on, '')
@@ -276,7 +277,7 @@ describe('platform', () => {
     ].join('\n')
   const PS_SETTINGS = '--settings "{\\"crossSessionInbound\\":\\"accept\\"}" --dangerously-skip-permissions --output-format json'
 
-  test('Windows, launchRoute powershell: the worker starts through the PowerShell tool, Start-Process with the prompt on standard input; found and registered as by the Bash route', { options: PS_OPTIONS }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell: the worker starts through the PowerShell tool, Start-Process with the prompt on standard input; found and registered as by the Bash route', { options: PS_OPTIONS }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     const out = await settled(w, launchTool($, winArgs))
@@ -308,7 +309,7 @@ describe('platform', () => {
     expect(w.runs.every(argv => argv[0] === 'node' || (argv[0] === POWERSHELL && /\/(probe|files)\.ps1$/.test(String(argv[6]))))).toBe(true)
   })
 
-  test('Windows, launchRoute powershell: a resume passes --resume after the model and sets the entry\'s config dir', { options: PS_OPTIONS }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell: a resume passes --resume after the model and sets the entry\'s config dir', { options: PS_OPTIONS }, async ($, on) => {
     const registry = JSON.stringify(JSON.parse(REGISTRY_TEXT).map((one: { session_id?: string }) => (one.session_id === SID_DEAD ? { ...one, config_dir: 'C:/fixture/lic/b' } : one)))
     WINDOWS.workerConfigDir = 'C:\\fixture\\lic\\b'
     try {
@@ -322,7 +323,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: an inline prompt that starts like a POSIX path is refused, as a prompt file would be, and nothing is written', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: an inline prompt that starts like a POSIX path is refused, as a prompt file would be, and nothing is written', { options: NO_PICKER }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     const { prompt_file: _file, ...inline } = winArgs
@@ -331,7 +332,7 @@ describe('platform', () => {
     expect(w.writes.some(one => one.path.endsWith('.prompt.md'))).toBe(false)
   })
 
-  test('Windows, launchRoute powershell: an inline prompt goes to standard input from the prompt file of the mod', { options: PS_OPTIONS }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell: an inline prompt goes to standard input from the prompt file of the mod', { options: PS_OPTIONS }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     const { prompt_file: _file, ...inline } = winArgs
@@ -349,7 +350,7 @@ describe('platform', () => {
     expect(w.powershell.length).toBe(0)
   })
 
-  test('Windows, launchRoute powershell: a pid file naming another pid is said in the answer; the probe\'s pid is the one registered', { options: PS_OPTIONS }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell: a pid file naming another pid is said in the answer; the probe\'s pid is the one registered', { options: PS_OPTIONS }, async ($, on) => {
     WINDOWS.pidFileText = '7002\r\n'
     try {
       const w = winWorld(on, '')
@@ -362,7 +363,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows, launchRoute powershell: no pid file (not written yet, or unreadable) changes nothing', { options: PS_OPTIONS }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell: no pid file (not written yet, or unreadable) changes nothing', { options: PS_OPTIONS }, async ($, on) => {
     WINDOWS.pidFileText = undefined
     try {
       const w = winWorld(on, '')
@@ -375,7 +376,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows, launchRoute powershell, the trace on: the start names the route; the worker line says whether the pid file agrees', { options: { ...PS_OPTIONS, debug: true } }, async ($, on) => {
+  windowsTest('Windows, launchRoute powershell, the trace on: the start names the route; the worker line says whether the pid file agrees', { options: { ...PS_OPTIONS, debug: true } }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     await settled(w, launchTool($, winArgs))
@@ -384,7 +385,7 @@ describe('platform', () => {
     expect(lines.find(line => line.event === 'worker.found')).toMatchObject({ pid: 7001, pidFile: 'same' })
   })
 
-  test('Windows: a launchRoute other than powershell is the Bash route', { options: { ...NO_PICKER, launchRoute: 'pwsh' } }, async ($, on) => {
+  windowsTest('Windows: a launchRoute other than powershell is the Bash route', { options: { ...NO_PICKER, launchRoute: 'pwsh' } }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     await settled(w, launchTool($, winArgs))
@@ -393,7 +394,7 @@ describe('platform', () => {
     expect(w.reads.some(path => path.endsWith('.pid'))).toBe(false)
   })
 
-  test('Windows: a new claude.exe whose sessions file the probe found nowhere is still the worker', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: a new claude.exe whose sessions file the probe found nowhere is still the worker', { options: NO_PICKER }, async ($, on) => {
     WINDOWS.isWorkerUnplaced = true
     try {
       const w = winWorld(on, '')
@@ -406,7 +407,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: a picker named by absolute path runs, and its answer is taken in native form', { options: { ...WIN_OPTIONS, licencePickCommand: 'C:/fixture/bin/pick.exe --need {need}' } }, async ($, on) => {
+  windowsTest('Windows: a picker named by absolute path runs, and its answer is taken in native form', { options: { ...WIN_OPTIONS, licencePickCommand: 'C:/fixture/bin/pick.exe --need {need}' } }, async ($, on) => {
     WINDOWS.workerConfigDir = 'C:\\fixture\\lic\\a'
     try {
       const w = winWorld(on)
@@ -420,7 +421,7 @@ describe('platform', () => {
     }
   })
 
-  test('Windows: a picker by bare name is refused before anything runs', { options: { ...WIN_OPTIONS, licencePickCommand: 'pick --need {need}' } }, async ($, on) => {
+  windowsTest('Windows: a picker by bare name is refused before anything runs', { options: { ...WIN_OPTIONS, licencePickCommand: 'pick --need {need}' } }, async ($, on) => {
     const w = winWorld(on)
     await boot($, `C:${ORCH_DIR}`)
     const out = await launchTool($, winArgs)
@@ -429,7 +430,7 @@ describe('platform', () => {
     expect(w.bash.length).toBe(0)
   })
 
-  test('Windows: a prompt too long for the command line is refused, a POSIX path too', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: a prompt too long for the command line is refused, a POSIX path too', { options: NO_PICKER }, async ($, on) => {
     const w = winWorld(on, '')
     await boot($, `C:${ORCH_DIR}`)
     const big = await launchTool($, { ...winArgs, prompt_file: '/c/work/new/big.md' })
@@ -441,14 +442,14 @@ describe('platform', () => {
     expect(w.bash.length).toBe(0)
   })
 
-  test('Windows: an empty prompt file is told by $.fs.stat', { options: NO_PICKER }, async ($, on) => {
+  windowsTest('Windows: an empty prompt file is told by $.fs.stat', { options: NO_PICKER }, async ($, on) => {
     const w = world(on, '', false, REGISTRY_TEXT, WINDOWS_ENV)
     await boot($, `C:${ORCH_DIR}`)
     expect(String((await launchTool($, winArgs)).deny)).toBe('session-control: refused: prompt file C:/work/new/prompt.md is missing or empty')
     expect(w.bash.length).toBe(0)
   })
 
-  test('Windows: a session\'s output box reads its transcript through the helper', { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest('Windows: a session\'s output box reads its transcript through the helper', { options: WIN_OPTIONS }, async ($, on) => {
     const w = winWorld(on)
     stubPanel(on)
     await boot($, `C:${ORCH_DIR}`)
@@ -459,13 +460,13 @@ describe('platform', () => {
     expect(w.calls).toContainEqual({ op: 'tail', request: { path: `/fixture/lic/a/projects/-work-a/${SID_ALIVE}.jsonl`, lines: 600, width: 20000 } })
   })
 
-  test('Windows: a HOME that Git Bash handed on (/c/...) is home, in native form', { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest('Windows: a HOME that Git Bash handed on (/c/...) is home, in native form', { options: WIN_OPTIONS }, async ($, on) => {
     const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, { ...WINDOWS_ENV, USERPROFILE: 'C:\\Users\\other', HOME: '/c/fixture/home' })
     await boot($, `C:${ORCH_DIR}`)
     expect(w.calls.some(one => one.op === 'writeAtomic' && one.request.path === WIN_REGISTRY)).toBe(true)
   })
 
-  test('Windows: a registry write the helper fails is said in the answer, and nothing writes the registry another way', { options: WIN_OPTIONS }, async ($, on) => {
+  windowsTest('Windows: a registry write the helper fails is said in the answer, and nothing writes the registry another way', { options: WIN_OPTIONS }, async ($, on) => {
     const w = winWorld(on)
     await boot($, `C:${ORCH_DIR}`)
     WINDOWS.isMoveBroken = true
@@ -560,6 +561,8 @@ describe('debug trace', () => {
         nodePath: '',
         launchRoute: 'bash',
         notices: 'on',
+        instructionGate: true,
+        instructionGateModel: 'claude-sonnet-5-6',
         desktopPaneScroll: 'spare',
         desktopStyle: 'tint-soft',
         desktopIcons: 'text',
@@ -790,7 +793,7 @@ describe('one probe at a time, the poll\'s rest and the tracking toast per episo
     }
   })
 
-  test('Windows: two tools at once probe one after the other, the second waiting in the helper\'s short pauses: never two probes at once', { options: { ...OPTIONS, orchestratorDir: `C:${ORCH_DIR}` } }, async ($, on) => {
+  windowsTest('Windows: two tools at once probe one after the other, the second waiting in the helper\'s short pauses: never two probes at once', { options: { ...OPTIONS, orchestratorDir: `C:${ORCH_DIR}` } }, async ($, on) => {
     const w = world(on, '/fixture/lic/a\n', true, REGISTRY_TEXT, { OS: 'Windows_NT', USERPROFILE: 'C:\\fixture\\home' })
     await boot($, `C:${ORCH_DIR}`)
     WINDOWS.probeMs = 3000
@@ -834,7 +837,7 @@ describe('one probe at a time, the poll\'s rest and the tracking toast per episo
     }
   })
 
-  test('a probe that fails now and then is one episode, one tracking toast; the same problem again after 10 minutes without it is toasted again', { options: { ...OPTIONS, orchestratorDir: `C:${ORCH_DIR}` } }, async ($, on) => {
+  windowsTest('a probe that fails now and then is one episode, one tracking toast; the same problem again after 10 minutes without it is toasted again', { options: { ...OPTIONS, orchestratorDir: `C:${ORCH_DIR}` } }, async ($, on) => {
     const tracking = (w: World) => w.toasts.filter(text => text.startsWith('Tracking problem \u00B7 '))
     WINDOWS.isProbeBroken = true
     try {

@@ -4,7 +4,7 @@
 // object, `{"ok":true,...}` or `{"ok":false,"code":"<CODE>"}`, and exits 0 or 1. The codes are fixed (protocol.mjs):
 // no error message, path or file content is ever part of an answer.
 //
-//   probe         {args}                              -> {out}       Linux only: the P, A and T lines (linux.mjs)
+//   probe         {args}                              -> {out}       Linux only: the P, N, A and T lines (linux.mjs)
 //   writeAtomic   {path, text, expected?}             -> {written}
 //   renameOver    {from, to}                          -> {}
 //   removeFile    {path, regularOnly?}                -> {removed}   regularOnly: a symbolic link is refused (IS_LINK), so is
@@ -15,7 +15,9 @@
 //   filesNewerThan {dir, since, max}                  -> {files: [{path, mtimeMs}], total}   read-only
 //   hashTree      {root, dirs, files}                 -> {files: [{path, sha256}], total}    read-only, links not followed
 //   processTree   {pid, start}                        -> {out}       Linux only: the tree lines (stop.mjs; read-only)
-//   stopProcesses {wait, targets: ['<pid>:<start>']}  -> {out}       Linux only: the stop's lines (stop.mjs; signals sent)
+//   stopProcesses {wait, targets: ['<pid>:<start>'], container?}  -> {out}   Linux only: the stop's lines (stop.mjs; signals
+//                                                                    sent; with container, a Docker container id, inside
+//                                                                    it by `docker exec -u 0 <id> kill`)
 //   probeUsage    {configDir, isInherited?}           -> {five, seven}  `claude -p /usage` for that config directory: each
 //                                                                    window {percent, resets} or null; codes NO_CLAUDE,
 //                                                                    TIMEOUT, NOT_LOGGED_IN, PARSE, FAILED (usage.mjs)

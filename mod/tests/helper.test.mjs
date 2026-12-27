@@ -655,6 +655,100 @@ test('probe: a pid whose sessions file records another procStart than its stat f
   }
 })
 
+// ---------------------------------------------------------------- the probe: a claude process inside a container
+
+/**
+ * Adds to a fake tree a claude process of a container as the host's /proc shows it: under the host pid `pid`, its pid
+ * inside as the last number of its NSpid line. Without `cwd` and `environ` neither can be read, as for a container
+ * under another uid.
+ */
+function containerProcess(tree, pid, inner, start, { cwd, environ } = {}) {
+  const dir = join(tree.proc, String(pid))
+  fs.mkdirSync(dir)
+  fs.writeFileSync(join(dir, 'comm'), 'claude\n')
+  fs.writeFileSync(join(dir, 'stat'), `${pid} (claude) ${Array.from({ length: 50 }, (_, at) => (at === 0 ? 'S' : at === 19 ? start : String(at))).join(' ')}\n`)
+  fs.writeFileSync(join(dir, 'cmdline'), 'claude\0-p\0--model\0opus\0-n\0w-dc\0')
+  fs.writeFileSync(join(dir, 'status'), `Name:\tclaude\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t${pid}\nPid:\t${pid}\nNStgid:\t${pid}\t${inner}\nNSpid:\t${pid}\t${inner}\nNSpgid:\t${pid}\t${inner}\n`)
+  if (environ !== undefined) fs.writeFileSync(join(dir, 'environ'), environ)
+  if (cwd !== undefined) fs.symlinkSync(cwd, join(dir, 'cwd'))
+}
+
+/** A sessions file as the engine inside a container writes it into the config dir the container mounts. */
+function containerSession(dir, inner, fields) {
+  fs.mkdirSync(join(dir, 'sessions'), { recursive: true })
+  fs.writeFileSync(join(dir, 'sessions', `${inner}.json`), JSON.stringify({ pid: inner, name: 'name-in-file', messagingSocketPath: '/tmp/in-file.sock', ...fields }))
+}
+
+const FAKE = tree => ({ SC_HELPER_TEST: '1', SC_HELPER_PROC_ROOT: tree.proc })
+const CONTAINER_CMD = 'claude -p --model opus -n w-dc '
+
+test('probe: a claude process inside a container gets its N line, its cwd and config dir from the sessions file of its pid inside (procStart its own start), and its A line through that file', { skip: !IS_LINUX }, () => {
+  const tree = fakeTree()
+  try {
+    const lic = join(tree.root, 'lic')
+    containerProcess(tree, 500, 23, '9200000')
+    // A process of this machine names itself alone on its NSpid line: no N line for it.
+    fs.writeFileSync(join(tree.proc, '100', 'status'), 'Name:\tclaude\nNSpid:\t100\n')
+    containerSession(lic, 23, { sessionId: 'sid-c', procStart: '9200000', cwd: '/w/work' })
+    // Never its files: the one of its host pid, and one of its pid inside that an earlier process left under another dir.
+    containerSession(tree.cfg, 500, { sessionId: 'sid-host-pid', procStart: '9200000', cwd: '/w/of-host-pid' })
+    containerSession(tree.cfg, 23, { sessionId: 'sid-stale', procStart: '111', cwd: '/w/stale' })
+    const run = helper('probe', { args: [...tree.args, `c:${tree.cfg}`, `c:${lic}`, `pid:500|${lic}`] }, FAKE(tree))
+    assert.equal(run.code, 0)
+    const recorded = RECORDED.replaceAll('<cfg>', tree.cfg).replaceAll('<root>', tree.root).split('\n')
+    assert.equal(
+      run.answer.out,
+      [...recorded.slice(0, 3), `P\t500\tclaude\t6765\t/w/work\t${lic}\t${CONTAINER_CMD}`, 'N\t500\t23', ...recorded.slice(3, 7), 'A\t500\tclaude\t9200000\t9200000\tsid-c\tS', ''].join('\n'),
+    )
+    for (const leak of ['name-in-file', '/tmp/in-file.sock', 'sid-host-pid', '/w/of-host-pid', 'sid-stale', '/w/stale']) assert.ok(!run.stdout.includes(leak), leak)
+    // The dir of a pid: argument is a candidate too, with no c: argument at all.
+    const byPid = helper('probe', { args: [`pid:500|${lic}`] }, FAKE(tree)).answer.out
+    assert.ok(byPid.includes(`P\t500\tclaude\t6765\t/w/work\t${lic}\t${CONTAINER_CMD}\nN\t500\t23\n`), byPid)
+    // Asked nothing: the process is listed with its N line, its cwd and config dir unknown.
+    const bare = helper('probe', { args: [] }, FAKE(tree)).answer.out
+    assert.ok(bare.includes(`P\t500\tclaude\t6765\t\t\t${CONTAINER_CMD}\nN\t500\t23\n`), bare)
+    assert.ok(!bare.includes('N\t100\t') && !bare.includes('N\t4\t'), bare)
+  } finally {
+    fs.rmSync(tree.root, { recursive: true, force: true })
+  }
+})
+
+test('probe: a sessions file of the pid inside with another procStart (left by an earlier process of that pid) gives no cwd and no config dir, and its A line shows both starts', { skip: !IS_LINUX }, () => {
+  const tree = fakeTree()
+  try {
+    const lic = join(tree.root, 'lic')
+    containerProcess(tree, 500, 23, '9200000')
+    containerSession(lic, 23, { sessionId: 'sid-old', procStart: '8100000', cwd: '/w/old' })
+    const out = helper('probe', { args: [`c:${lic}`, `pid:500|${lic}`] }, FAKE(tree)).answer.out
+    assert.ok(out.includes(`P\t500\tclaude\t6765\t\t\t${CONTAINER_CMD}\nN\t500\t23\n`), out)
+    assert.ok(out.includes('A\t500\tclaude\t9200000\t8100000\tsid-old\tS\n'), out)
+    assert.ok(!out.includes('/w/old'), out)
+    // A file with its start and no cwd proves nothing either.
+    containerSession(lic, 23, { sessionId: 'sid-c', procStart: '9200000' })
+    const noCwd = helper('probe', { args: [`c:${lic}`] }, FAKE(tree)).answer.out
+    assert.ok(noCwd.includes(`P\t500\tclaude\t6765\t\t\t${CONTAINER_CMD}\nN\t500\t23\n`), noCwd)
+  } finally {
+    fs.rmSync(tree.root, { recursive: true, force: true })
+  }
+})
+
+test('probe: the CLAUDE_CONFIG_DIR of a process inside a container is a path of the container and never its config dir; the cwd /proc gives stays', { skip: !IS_LINUX }, () => {
+  const tree = fakeTree()
+  try {
+    const lic = join(tree.root, 'lic')
+    containerProcess(tree, 600, 77, '9300000', { cwd: '/w/inside', environ: 'PATH=/usr/bin\0CLAUDE_CONFIG_DIR=/home/inside/.claude\0' })
+    const unknown = helper('probe', { args: [] }, FAKE(tree)).answer.out
+    assert.ok(unknown.includes(`P\t600\tclaude\t5765\t/w/inside\t\t${CONTAINER_CMD}\nN\t600\t77\n`), unknown)
+    assert.ok(!unknown.includes('/home/inside/.claude'), unknown)
+    containerSession(lic, 77, { sessionId: 'sid-d', procStart: '9300000', cwd: '/w/in-file' })
+    const proved = helper('probe', { args: [`c:${lic}`] }, FAKE(tree)).answer.out
+    assert.ok(proved.includes(`P\t600\tclaude\t5765\t/w/inside\t${lic}\t${CONTAINER_CMD}\nN\t600\t77\n`), proved)
+    assert.ok(!proved.includes('/w/in-file') && !proved.includes('/home/inside/.claude'), proved)
+  } finally {
+    fs.rmSync(tree.root, { recursive: true, force: true })
+  }
+})
+
 // ---------------------------------------------------------------- the stop of stop_worker, on real processes
 
 /** Field 22 of /proc/<pid>/stat, or '' when the pid is gone. */
@@ -752,6 +846,72 @@ const lines = out => out.replace(/\n$/, '').split('\n').map(line => line.split('
     }
   })
 }
+
+/**
+ * A stand-in `docker` in a folder of its own, first on the PATH of a helper run: it appends its arguments to `log`, one
+ * call per line, and (unless `isDead`: exit 1, as when the container is gone) does what `docker exec -u 0 <id> kill
+ * -<SIGNAL> <pid>` does to a process of this machine, whose pid inside is its pid.
+ */
+function standInDocker(isDead = false) {
+  const dir = scratch()
+  const log = join(dir, 'docker.log')
+  const body = isDead ? 'exit 1' : 'if [ "$1" = exec ] && [ "$2" = -u ] && [ "$3" = 0 ] && [ "$5" = kill ]; then exec kill "$6" "$7"; fi; exit 2'
+  fs.writeFileSync(join(dir, 'docker'), `#!/bin/sh\necho "$*" >> '${log}'\n${body}\n`, { mode: 0o755 })
+  const calls = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').replace(/\n$/, '').split('\n') : [])
+  return { dir, env: { PATH: `${dir}:${process.env.PATH}` }, calls }
+}
+
+const CONTAINER = 'abcdef0123456789'
+
+test('stop (helper) with a container: every signal is a `docker exec -u 0 <container> kill -<SIGNAL> <pid inside>`, the checks stay on /proc, the bystander is untouched', { skip: !IS_LINUX || !has('pgrep') }, async () => {
+  const tree = await throwawayTree()
+  const starts = new Map([...tree.all, tree.bystander.pid].map(pid => [pid, startOf(pid)]))
+  const docker = standInDocker()
+  try {
+    const targets = tree.all.map(pid => `${pid}:${starts.get(pid)}`)
+    const stopped = helper('stopProcesses', { wait: 2, targets, container: CONTAINER }, docker.env).answer.out
+    const steps = lines(stopped)
+    const sent = steps.filter(cols => cols[0] === 'S')
+    // One docker call per signal line, in the same order, with the signal and the pid of that line; nothing else ran.
+    assert.deepEqual(docker.calls(), sent.map(cols => `exec -u 0 ${CONTAINER} kill -${cols[2]} ${cols[1]}`))
+    assert.deepEqual(sent[0].slice(0, 3), ['S', String(tree.root.pid), 'TERM'])
+    assert.ok(sent.every(cols => cols[4] === '0' && tree.all.includes(Number(cols[1]))), stopped)
+    assert.ok(sent.some(cols => cols[2] === 'KILL'), stopped)
+    const ends = steps.filter(cols => cols[0] === 'F')
+    assert.ok(ends.every(cols => cols[2] === 'gone' || (cols[2] === 'exited' && cols[1] === String(tree.root.pid))), stopped)
+    await new Promise(done => setTimeout(done, 300))
+    for (const pid of tree.all) assert.equal(startOf(pid) === starts.get(pid), false, `${pid} is still there`)
+    assert.equal(startOf(tree.bystander.pid), starts.get(tree.bystander.pid))
+  } finally {
+    cleanup(tree, starts)
+    fs.rmSync(docker.dir, { recursive: true, force: true })
+  }
+})
+
+test('stop (helper) with a container whose docker exec fails: no signal reaches the process by another way, each one is answered alive, never gone; a pid with another start is not even tried', { skip: !IS_LINUX }, async () => {
+  const sleeper = spawn('sleep', ['300'], { stdio: 'ignore' })
+  await new Promise(done => setTimeout(done, 100))
+  const start = startOf(sleeper.pid)
+  const docker = standInDocker(true)
+  try {
+    const run = targets => lines(helper('stopProcesses', { wait: 1, targets, container: CONTAINER }, docker.env).answer.out)
+    const steps = run([`${sleeper.pid}:${start}`])
+    assert.deepEqual(steps.filter(cols => cols[0] === 'S').map(cols => [cols[1], cols[2], cols[4]]), [[String(sleeper.pid), 'TERM', '1'], [String(sleeper.pid), 'KILL', '1']])
+    assert.deepEqual(steps.filter(cols => cols[0] === 'C').map(cols => cols[3]), ['alive', 'alive'])
+    assert.deepEqual(steps.at(-1).slice(0, 3), ['F', String(sleeper.pid), 'alive'])
+    assert.deepEqual(docker.calls(), [`exec -u 0 ${CONTAINER} kill -TERM ${sleeper.pid}`, `exec -u 0 ${CONTAINER} kill -KILL ${sleeper.pid}`])
+    assert.equal(startOf(sleeper.pid), start)
+    assert.deepEqual(run([`${sleeper.pid}:${Number(start) + 1}`]), [['X', String(sleeper.pid), 'gone'], ['F', String(sleeper.pid), 'gone', '']])
+    assert.equal(docker.calls().length, 2)
+    // A container that is no id as docker ps prints one is refused whole: nothing runs.
+    for (const container of ['', 'abc', '$(reboot)', 'abcdef012345; reboot', 'ABCDEF012345', 12]) assertFailure(helper('stopProcesses', { wait: 1, targets: [`${sleeper.pid}:${start}`], container }, docker.env), 'BAD_REQUEST')
+    assert.equal(docker.calls().length, 2)
+    assert.equal(startOf(sleeper.pid), start)
+  } finally {
+    sleeper.kill('SIGKILL')
+    fs.rmSync(docker.dir, { recursive: true, force: true })
+  }
+})
 
 test('stop: a bad request is a fixed code, and a target list is never read from a fake /proc tree', { skip: !IS_LINUX }, () => {
   assertFailure(helper('processTree', { pid: 0, start: '1' }), 'BAD_REQUEST')

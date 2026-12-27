@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, ProcessRunInit, ProcessRunResult, Register } from 'claude-code'
+import type { EngineInterface, ProcessRunInit, ProcessRunResult, Register, ToolCallResult } from 'claude-code'
 
 import type { SectionAnimation, SessionEntry, SessionOutcome, SessionRow } from '../types'
 import { ARCHIVE_SCHEMA, ARCHIVED_HEADING, DECISIONS_ARCHIVE, DECISION_SCHEMA, POINT_SCHEMA, QUEUE_SCHEMA, appendDecision, archiveDecisions, editOpenPoints, editQueue, findDecisionSection, listOpenPoints, listQueue } from './bookkeeping'
@@ -11,6 +11,7 @@ import {
   TRACE_MAX_BYTES,
   TRACE_MAX_STRING,
   chunkLines,
+  failureText,
   isTraceSwitch,
   messageFields,
   needsRotation,
@@ -21,6 +22,7 @@ import {
   utf8Bytes,
 } from './trace'
 import { selectHost } from './host'
+import { findContainer, noContainerText } from './host-shared'
 import type { Host, HostEnvName, HostPort, RemoveOutcome, TailShape, WorkerWant } from './host'
 import { HELPER_SCRIPT, NODE_REFUSAL, NODE_WARNING, isNodeMissing, withHelper } from './host-helper'
 import type { HelperNote } from './host-helper'
@@ -66,6 +68,42 @@ import { DIGEST_SCHEMA, digestKeyDir, digestStoreKey, digestText, lastCallOf, wi
 import type { DigestEvent } from './digest'
 import { STOP_SCHEMA, abortCheck, stopProofText } from './stop'
 import { signoffDenyText, signoffVerdict } from './guard'
+import {
+  GATE_ANSWER_SCHEMA,
+  GATE_LOG,
+  GATE_MAX_TOKENS,
+  GATE_MODEL_DEFAULT,
+  GATE_OVERRIDE_SCHEMA,
+  GATE_PARALLEL,
+  GATE_RETRY_MS,
+  GATE_SYSTEM,
+  GATE_TIMEOUT_MS,
+  addedText,
+  addedUnits,
+  corpusFile,
+  corpusView,
+  editedText,
+  gateDenyText,
+  gateKeyDir,
+  gateLogLine,
+  gateNoticeText,
+  gatePlaces,
+  gateQuestion,
+  gateReportText,
+  gateStoreKey,
+  gateUncheckedText,
+  hash,
+  isNoteName,
+  keepVerdict,
+  overrideNoticeText,
+  overrideOf,
+  parseAnswer,
+  parseGateState,
+  recordOverride,
+  tieFindings,
+  without,
+} from './gate'
+import type { Finding, GatePlaces, GateState, GateTrigger, RawFinding } from './gate'
 import { findSecrets, secretScanLine, tallyFromAnswer, tallyOf } from './secrets'
 import { hasSignoffBlock, isSkillTest, promptLint, signoffLint } from './lint'
 import type { StandingRead } from './lint'
@@ -98,9 +136,15 @@ import {
   CLOSE_SCHEMA,
   RETIRE_SCHEMA,
   composePrompt,
+  containerProbeDirs,
+  devcontainerRefusal,
+  entryDevcontainer,
+  entrySessionsPid,
   fillFromEntry,
   filledFields,
   launchArgsOf,
+  launchDevcontainer,
+  sessionsPid,
   planRunFiles,
   promptSourceRefusal,
   rulesWanted,
@@ -264,6 +308,10 @@ const STOP_TOOL = 'mcp__session-control__stop_worker'
 const DIGEST_TOOL = 'mcp__session-control__turn_digest'
 const LICENCES_TOOL = 'mcp__session-control__list_licences'
 const USAGE_TOOL = 'mcp__session-control__probe_licence_usage'
+/** As a pattern: the engine's generated tool types name this tool only where the instructionGate option is on. */
+const GATE_TOOL = /^mcp__session-control__gate_override$/
+/** The engine's file-editing tools that can write a corpus file (NotebookEdit writes notebooks only). */
+const EDIT_TOOLS = /^(Edit|Write|MultiEdit)$/
 /** The engine tools the sign-off guard looks at (guard.ts): Bash and PowerShell, by their command. */
 const SIGNOFF_TOOLS = /^(Bash|PowerShell)$/
 
@@ -311,6 +359,9 @@ type Config = {
   lockDirs: string
   /** More licence directories for the licence tools (licences.ts), comma separated absolute paths; empty: none. */
   licenceDirs: string
+  /** The instruction gate (gate.ts), and the model it asks. */
+  instructionGate: boolean
+  instructionGateModel: string
   /** How the desktop panel lets its sections scroll (core.ts desktopPaneScroll); an unknown value counts as `spare`. */
   desktopPaneScroll: DesktopPaneScroll
   /** The look of the desktop panel's `sections` view (core.ts desktopStyle); an unknown value counts as `tint-soft`. */
@@ -344,6 +395,8 @@ let config: Config = {
   modSource: '',
   lockDirs: '',
   licenceDirs: '',
+  instructionGate: false,
+  instructionGateModel: GATE_MODEL_DEFAULT,
   desktopPaneScroll: 'spare',
   desktopStyle: DESKTOP_STYLE_DEFAULT,
   desktopIcons: 'text',
@@ -434,6 +487,15 @@ const issuedNames = new Set<string>()
  * and the board is on there (startSession); else the guard passes every call.
  */
 let isGuarded = false
+/**
+ * The instruction gate of this load (gate.ts): its state, read from $.store at the session's start (a first run records
+ * the corpus as it stands); whether its tool is registered; the corpus files a call is editing or being checked for now,
+ * which the backstop leaves to that call; and when a backstop check last failed (epoch ms).
+ */
+let gateLoading: Promise<GateState> | undefined
+let isGateArmed = false
+let gateBusy: string[] = []
+let gateFailedAt: number | undefined
 /**
  * The notices' debounce state of this load (notices.ts), read from $.store at its first use under the orchestrator
  * directory's key and written back when it changes; `noticeSaved` is the text last written. A store that cannot be read
@@ -882,9 +944,11 @@ async function ensureHelperFiles($: EngineInterface): Promise<void> {
  * The process facts (host.probe); `configDirs` are where the probe may look for sessions files too. On Windows the probe
  * finds a claude process's cwd and config dir only through its sessions file, so it also looks under the orchestrator's
  * own config dir and the discovered licences (probeConfigDirs); on Linux it reads both from /proc for every process and
- * takes no folders, so nothing is added there.
+ * takes none of them. A claude process inside a container is the exception there: /proc gives neither for it, so the
+ * Linux probe looks under the config dirs of the devcontainer launches in flight (`containerDirs`) and of the registry
+ * entries that record a devcontainer (containerProbeDirs); with none of those it is asked exactly what it was.
  */
-async function probe($: EngineInterface, entries: readonly SessionEntry[], configDirs: readonly string[] = []): Promise<ProcFacts> {
+async function probe($: EngineInterface, entries: readonly SessionEntry[], configDirs: readonly string[] = [], containerDirs: readonly string[] = []): Promise<ProcFacts> {
   const machine = await hostOf($)
   // One probe at a time: a running one is waited for in short pauses, each a process (host.pause), never on the hook's
   // own clock; past PROBE_WAIT_MS (by the clock, or by the count of pauses) this one runs anyway.
@@ -897,7 +961,7 @@ async function probe($: EngineInterface, entries: readonly SessionEntry[], confi
   try {
     const isWindows = machine.platform === 'windows'
     const extra = isWindows ? (await probeConfigDirs($).catch(() => [])).filter(dir => !configDirs.some(one => machine.isDefaultConfigDir(one, dir))) : []
-    const facts = await machine.probe(portOf($), entries, [...configDirs, ...extra])
+    const facts = await machine.probe(portOf($), entries, isWindows ? [...configDirs, ...extra] : containerProbeDirs(entries, containerDirs))
     if (isWindows) noteUnreadable($, facts)
     temp ??= tempPlaces($, isWindows)
     return { ...facts, temp: await temp }
@@ -1126,7 +1190,7 @@ async function noticeStateOf($: EngineInterface): Promise<NoticeState> {
 async function pruneNoticeKeys($: EngineInterface, own: string): Promise<void> {
   const keys = await $.store.keys().catch(() => [] as string[])
   for (const key of keys) {
-    const dir = noticeKeyDir(key) ?? digestKeyDir(key)
+    const dir = noticeKeyDir(key) ?? digestKeyDir(key) ?? gateKeyDir(key)
     if (dir === undefined || key === own) continue
     if (!(await $.fs.exists(dir).catch(() => true))) await $.store.delete(key).catch(() => undefined)
   }
@@ -1217,16 +1281,21 @@ async function deliver($: EngineInterface, notices: readonly Notice[], toasts: T
 
 /**
  * The pid of a live claude process that holds a session (sessionHolderPid): each one's sessions file is read under the
- * licence given and under its own config dir (the default one when it has none).
+ * licence given and under its own config dir (the default one when it has none). A process inside a container
+ * (ProcFact.nsPid) has its file under its pid inside, a number another container's or the host's process may have had
+ * before it: that file is read only under the config dir the probe proved for it by the file's own procStart
+ * (sessionsFileDirs). When the probe proved none for such a process, one more probe looks under the licence given.
  */
-async function sessionHolder($: EngineInterface, claude: readonly ProcFact[], configDir: string, sessionId: string): Promise<number | undefined> {
+async function sessionHolder($: EngineInterface, entries: readonly SessionEntry[], given: readonly ProcFact[], configDir: string, sessionId: string): Promise<number | undefined> {
   const machine = await hostOf($)
   const defaultDir = machine.defaultConfigDir(await homeDir($), undefined)
   const bare = (dir: string) => dir.replace(/[\\/]+$/, '')
+  const isUnproved = given.some(one => one.nsPid !== undefined && one.configDir === '')
+  const claude = isUnproved ? ((await probe($, entries, [], [configDir]).catch(() => undefined))?.claude ?? given) : given
   const sidOfPid = new Map<number, string>()
   for (const proc of claude) {
-    for (const dir of new Set([bare(configDir), bare(proc.configDir !== '' ? proc.configDir : defaultDir)])) {
-      const file = sessionFileFacts(await $.fs.read(`${dir}/sessions/${proc.pid}.json`).catch(() => ''))
+    for (const dir of sessionsFileDirs(proc, [bare(configDir), bare(proc.configDir !== '' ? proc.configDir : defaultDir)])) {
+      const file = sessionFileFacts(await $.fs.read(`${dir}/sessions/${sessionsPid(proc)}.json`).catch(() => ''))
       if (file.sessionId === sessionId) sidOfPid.set(proc.pid, sessionId)
     }
   }
@@ -1234,13 +1303,25 @@ async function sessionHolder($: EngineInterface, claude: readonly ProcFact[], co
 }
 
 /**
- * An orphan's sessions file (under its config dir, or the default one when it has none): whether it names this
- * session's own id (the orchestrator's own process, when it runs headless, is never told), and the session id it names.
+ * The config dirs a process's sessions file is read under, of `dirs`: all of them for a process of this machine; for one
+ * inside a container (ProcFact.nsPid) only the dir the probe proved by the file's procStart (its `configDir`), none
+ * when it proved none: `sessions/<pid inside>.json` of any other dir may be another process's.
+ */
+function sessionsFileDirs(proc: ProcFact, dirs: readonly string[]): string[] {
+  if (proc.nsPid === undefined) return [...new Set(dirs)]
+  return proc.configDir === '' ? [] : [proc.configDir.replace(/[\\/]+$/, '')]
+}
+
+/**
+ * An orphan's sessions file (under its config dir, or the default one when it has none; by its pid inside for a
+ * process in a container, sessionsFileDirs): whether it names this session's own id (the orchestrator's own process,
+ * when it runs headless, is never told), and the session id it names.
  */
 async function orphanSession($: EngineInterface, proc: ProcFact): Promise<{ isOwn: boolean; sessionId?: string }> {
   const machine = await hostOf($)
-  const dir = proc.configDir !== '' ? proc.configDir : machine.defaultConfigDir(await homeDir($), undefined)
-  const file = sessionFileFacts(await $.fs.read(`${dir.replace(/[\\/]+$/, '')}/sessions/${proc.pid}.json`).catch(() => ''))
+  const [dir] = sessionsFileDirs(proc, [(proc.configDir !== '' ? proc.configDir : machine.defaultConfigDir(await homeDir($), undefined)).replace(/[\\/]+$/, '')])
+  // A process inside a container whose config dir the probe did not prove has no sessions file that is surely its own.
+  const file = dir === undefined ? {} : sessionFileFacts(await $.fs.read(`${dir}/sessions/${sessionsPid(proc)}.json`).catch(() => ''))
   const own = await $.session.id().catch(() => undefined)
   return { isOwn: own !== undefined && own !== '' && file.sessionId === own, ...(file.sessionId === undefined ? {} : { sessionId: file.sessionId }) }
 }
@@ -1560,8 +1641,10 @@ async function gather($: EngineInterface, notice: TaskNotice | undefined, isTick
     if (isTick) void driftCheck($, now)
     return
   }
-  // A launch's worker that did not appear in time is looked for under its config dir too (Windows), and registered here.
-  const facts = await probe($, parsed.entries, [...new Set(lateLaunches.map(one => one.verdict.configDir))])
+  // A launch's worker that did not appear in time is looked for under its config dir too (Windows; Linux for a launch
+  // inside a devcontainer), and registered here.
+  const lateContainerDirs = lateLaunches.filter(one => launchDevcontainer(one.args) !== undefined).map(one => one.verdict.configDir)
+  const facts = await probe($, parsed.entries, [...new Set(lateLaunches.map(one => one.verdict.configDir))], lateContainerDirs)
   const late = await registerLate($, parsed.entries, facts, now, toasts)
   const reread = late.isWritten ? parseRegistry(await readRegistryText($)) : undefined
   const entries = reread?.ok === true ? reread.entries : parsed.entries
@@ -1728,7 +1811,7 @@ async function registerLate($: EngineInterface, entries: readonly SessionEntry[]
     }
     const worker = await machine.findNewWorker(port, facts, launch.want, new Set([...launch.known, ...claimed]), launch.launchedAt)
     const resumeSid = launch.verdict.resumeSid
-    const read = worker === undefined ? {} : sessionFileFacts(await $.fs.read(`${launch.verdict.configDir}/sessions/${worker.pid}.json`).catch(() => ''))
+    const read = worker === undefined ? {} : sessionFileFacts(await $.fs.read(`${launch.verdict.configDir}/sessions/${sessionsPid(worker)}.json`).catch(() => ''))
     // A resume's session is the one it resumed: its sessions file counts only once it names that session.
     const fromFile = resumeSid === undefined || read.sessionId === resumeSid ? read : {}
     const sessionId = worker === undefined ? undefined : (resumeSid ?? fromFile.sessionId)
@@ -1740,7 +1823,7 @@ async function registerLate($: EngineInterface, entries: readonly SessionEntry[]
       continue
     }
     const inbox = { name: fromFile.name ?? launch.name, ...(fromFile.socketPath === undefined ? {} : { socketPath: fromFile.socketPath }) }
-    const entry = newRegistryEntry(launch.args, launch.verdict, worker.pid, sessionId, launch.files, inbox, Math.floor(launch.launchedAt / 1000), launch.prompt)
+    const entry = newRegistryEntry(launch.args, launch.verdict, worker.pid, sessionId, launch.files, inbox, Math.floor(launch.launchedAt / 1000), launch.prompt, worker.nsPid)
     const mode = registerMode(launch.verdict)
     const failed = await editRegistry($, async text => resumeGone(text, sessionId, mode) ?? registerEntry(text, entry, mode), freshText('headless-sessions.json'))
     trace($, 'worker.registered', { pid: worker.pid, sessionId, isRegistered: failed === undefined, isLate: true, ...(failed === undefined ? {} : messageFields(failed, 'reason')) })
@@ -1788,19 +1871,22 @@ async function registerFromResult(
 }
 
 /**
- * The inboxes the poll still waits for (inboxWaits): each worker's sessions file is read; once it names the session and
- * a socket, the socket (and the name it gives) goes into the entry that still records that pid (setInbox). A wait ends
- * when it is written, when no entry records that pid for the session any more, or LATE_LAUNCH_SEC after its launch.
+ * The inboxes the poll still waits for (inboxWaits): each worker's sessions file is read (by its pid inside for a
+ * worker in a container); once it names the session and a socket, the socket (and the name it gives) goes into the
+ * entry that still records that pid (setInbox). A wait ends when it is written, when no entry records that pid for the
+ * session any more, or LATE_LAUNCH_SEC after its launch.
  */
 async function fillInboxes($: EngineInterface, entries: readonly SessionEntry[], nowMs: number): Promise<void> {
   if (inboxWaits.length === 0) return
   const done = new Set<InboxWait>()
   for (const wait of [...inboxWaits]) {
-    if (nowMs > wait.until || !entries.some(one => one.session_id === wait.sessionId && one.pid === wait.pid)) {
+    const entry = entries.find(one => one.session_id === wait.sessionId && one.pid === wait.pid)
+    if (nowMs > wait.until || entry === undefined) {
       done.add(wait)
       continue
     }
-    const read = sessionFileFacts(await $.fs.read(`${wait.configDir}/sessions/${wait.pid}.json`).catch(() => ''))
+    // The file of the pid inside for a worker in a container (the entry's ns_pid).
+    const read = sessionFileFacts(await $.fs.read(`${wait.configDir}/sessions/${entrySessionsPid(entry) ?? wait.pid}.json`).catch(() => ''))
     if (read.sessionId !== wait.sessionId || read.socketPath === undefined) continue
     const inbox = { socketPath: read.socketPath, ...(read.name === undefined ? {} : { name: read.name }) }
     const failed = await editRegistry($, async text => setInbox(text, wait.sessionId, wait.pid, inbox))
@@ -2103,7 +2189,312 @@ async function recordDecision($: EngineInterface, input: Record<string, unknown>
   if (archive === undefined && (await $.fs.exists(archivePath).catch(() => true))) {
     return { deny: `${PLUGIN}: ${DECISIONS_ARCHIVE} is there but cannot be read, so the id cannot be checked against the archived decisions; nothing written` }
   }
-  return editHelper($, 'agreed-decisions.md', 'record-decision', text => appendDecision(text, input, archive))
+  const edit = () => editHelper($, 'agreed-decisions.md', 'record-decision', text => appendDecision(text, input, archive))
+  if (!isGateOn()) return edit()
+  // The instruction gate: a line that lands in a Standing section is checked first; in any other it adds nothing to the corpus.
+  const path = (await gatePlacesOf($)).decisions
+  const before = (await $.fs.read(path).catch(() => undefined)) ?? freshText('agreed-decisions.md') ?? ''
+  const edited = appendDecision(before, input, archive)
+  if (!edited.ok) return edit()
+  return gated($, 'decision', path, before, edited.text, edit, (answer, line) => ('result' in answer ? { result: `${answer.result}\n${line}` } : answer))
+}
+
+// ---------------------------------------------------------------- the instruction gate (gate.ts)
+// What an edit adds to the orchestrator's instruction corpus is compared with the rest of it by one model call: before a
+// file-editing call and a Standing decision (refused on a finding), after a shell command, and at the next prompt for a
+// change none of those saw. The state holds each file's text as last checked; whatever differs from it is unchecked.
+
+const isGateOn = () => isGuarded && config.instructionGate
+
+async function gatePlacesOf($: EngineInterface): Promise<GatePlaces> {
+  const machine = await hostOf($)
+  return gatePlaces(config.orchestratorDir, machine.nativePath(machine.defaultConfigDir(await homeDir($), await ownConfigDir($))))
+}
+
+/** Registers gate_override and reads the state, so a first run records the corpus before anything changes it. */
+async function armGate($: EngineInterface): Promise<void> {
+  if (!isGateArmed) {
+    isGateArmed = true
+    await $.tool.register({
+      name: 'gate_override',
+      description:
+        'Record that findings of the instruction gate are wrong, by their ids, with the reason. The refused edit, repeated unchanged, then passes once for those findings (any other finding still refuses it). ' +
+        'An unknown id is refused. The override is logged in gate-log.jsonl and must be stated with its reason in the summary of the turn.',
+      inputSchema: GATE_OVERRIDE_SCHEMA as unknown as Record<string, unknown>,
+    })
+  }
+  await gateStateOf($)
+}
+
+async function gateStateOf($: EngineInterface): Promise<GateState> {
+  gateLoading ??= loadGate($).catch((err: unknown) => {
+    gateLoading = undefined
+    throw err
+  })
+  return gateLoading
+}
+
+async function loadGate($: EngineInterface): Promise<GateState> {
+  const stored = await $.store.get(gateStoreKey(config.orchestratorDir)).catch((err: unknown) => {
+    storeFailed($, err)
+    return undefined
+  })
+  const known = parseGateState(stored)
+  if (known !== undefined) return known
+  const state: GateState = { files: {}, verdicts: [], overrides: [], untold: [] }
+  const places = await gatePlacesOf($)
+  const stamps = await gateStamps($, places)
+  for (const [path, text] of await gateCorpus($, places, state, stamps)) state.files[path] = { stamp: stamps.get(path) ?? '', text }
+  await saveGate($, state)
+  return state
+}
+
+async function saveGate($: EngineInterface, state: GateState): Promise<void> {
+  await $.store.set(gateStoreKey(config.orchestratorDir), state).catch((err: unknown) => storeFailed($, err))
+}
+
+const stampOf = (stat: { size: number; mtimeMs: number }) => `${stat.size}:${stat.mtimeMs}`
+
+/** Size and mtime of every corpus file that is there: four stats and one folder listing, no content read. */
+async function gateStamps($: EngineInterface, places: GatePlaces): Promise<Map<string, string>> {
+  const fixed = [places.rules, places.matrix, places.decisions, places.user]
+  const [stats, notes] = await Promise.all([Promise.all(fixed.map(path => $.fs.stat(path).catch(() => undefined))), $.fs.list(places.memoryDir).catch(() => [])])
+  const stamps = new Map<string, string>()
+  for (const [n, path] of fixed.entries()) {
+    const stat = stats[n]
+    if (stat?.kind === 'file') stamps.set(path, stampOf(stat))
+  }
+  for (const note of notes) if (note.kind === 'file' && isNoteName(note.name)) stamps.set(`${places.memoryDir}/${note.name}`, stampOf(note))
+  return stamps
+}
+
+/** The corpus as it stands: a file unchanged since its last check from the state, any other read. */
+async function gateCorpus($: EngineInterface, places: GatePlaces, state: GateState, stamps: ReadonlyMap<string, string>): Promise<Map<string, string>> {
+  const texts = await Promise.all(
+    [...stamps].map(async ([path, stamp]) => {
+      const known = state.files[path]
+      if (known !== undefined && known.stamp === stamp) return known.text
+      const text = await $.fs.read(path).catch(() => undefined)
+      return text === undefined ? undefined : corpusView(places, path, text)
+    }),
+  )
+  const corpus = new Map<string, string>()
+  for (const [n, path] of [...stamps.keys()].entries()) {
+    const text = texts[n]
+    if (text !== undefined) corpus.set(path, text)
+  }
+  return corpus
+}
+
+async function gateLog($: EngineInterface, event: Parameters<typeof gateLogLine>[1]): Promise<void> {
+  trace($, 'gate', { trigger: event.trigger, decision: event.decision, findings: event.findings?.length ?? 0 })
+  const problem = await appendLog($, orchPath(GATE_LOG), [gateLogLine(await $.clock.now(), event)]).catch((err: unknown) => errorText(err))
+  if (problem !== undefined) traceError($, 'gate.log', problem)
+}
+
+/** The model's findings for one question, or why there are none to go by. */
+async function askGate($: EngineInterface, question: { shared: string; own: string }): Promise<RawFinding[] | string> {
+  try {
+    const reply = await $.model.complete({
+      model: config.instructionGateModel,
+      system: GATE_SYSTEM,
+      prompt: [{ text: question.shared, cache: true }, { text: question.own }],
+      schema: GATE_ANSWER_SCHEMA,
+      effort: 'medium',
+      maxTokens: GATE_MAX_TOKENS,
+      timeoutMs: GATE_TIMEOUT_MS,
+    })
+    if (!reply.isAnswered) return reply.reason === 'aborted' ? `the model did not answer within ${GATE_TIMEOUT_MS / 1000} s` : `the model call failed: ${reply.reason}`
+    return parseAnswer(reply.text) ?? 'the model answered no readable JSON'
+  } catch (err) {
+    return `the model call failed: ${errorText(err)}`
+  }
+}
+
+/** What a check came to: nothing added, no usable answer, or the findings not overridden and the overrides that covered the rest. */
+type Judged = { kind: 'none' } | { kind: 'unchecked'; problem: string } | { kind: 'checked'; findings: Finding[]; used: { id: string; reason: string }[] }
+
+/** One file's change checked and logged; `isAhead`: before it is written, so a finding refuses it. The state's snapshot is the caller's to move. */
+async function judge($: EngineInterface, trigger: GateTrigger, path: string, before: string, after: string, isAhead: boolean): Promise<Judged> {
+  const places = await gatePlacesOf($)
+  const isDecisions = (one: string) => one === places.decisions
+  const added = addedUnits(before, after, isDecisions(path))
+  if (added.length === 0) return { kind: 'none' }
+  const state = await gateStateOf($)
+  const disk = await gateCorpus($, places, state, await gateStamps($, places))
+  const corpus = new Map(disk).set(path, without(after, added))
+  disk.set(path, isAhead ? before : after)
+  const question = gateQuestion(corpus, path, after, added)
+  // The same change against the same corpus has its verdict already: a repeat, with an override or without, asks nothing.
+  const key = hash(`${question.shared}${question.own}`)
+  let all = state.verdicts.find(one => one.key === key)?.findings
+  if (all === undefined) {
+    const raw = await askGate($, question)
+    if (typeof raw === 'string') {
+      await gateLog($, { trigger, file: path, decision: 'unchecked', problem: raw })
+      return { kind: 'unchecked', problem: raw }
+    }
+    all = tieFindings(raw, corpus, disk, addedText(after, added), isDecisions)
+  }
+  if (all.length > 0) {
+    keepVerdict(state, { key, trigger, file: path, findings: all })
+    await saveGate($, state)
+  }
+  const used = state.overrides.filter(one => all.some(finding => finding.id === one.id))
+  const findings = all.filter(one => !used.some(override => override.id === one.id))
+  await gateLog($, {
+    trigger,
+    file: path,
+    decision: findings.length === 0 ? 'passed' : isAhead ? 'refused' : 'reported',
+    findings: findings.length === 0 ? all : findings,
+    ...(findings.length === 0 && used.length > 0 ? { reason: used.map(one => one.reason).join('; ') } : {}),
+  })
+  return { kind: 'checked', findings, used }
+}
+
+/**
+ * A change that can still be refused: checked, then made by `run`. Once it is made its text is the file's checked text
+ * and the overrides it used are spent; a change that failed leaves both. An unchecked one is made too, `tell` adds the
+ * line that says so to its answer, and the snapshot stays, so the backstop finds the change.
+ */
+async function gated<T extends object>($: EngineInterface, trigger: GateTrigger, path: string, beforeText: string, afterText: string, run: () => Promise<T>, tell: (answer: T, line: string) => T): Promise<T | { deny: string }> {
+  gateBusy.push(path)
+  try {
+    const places = await gatePlacesOf($)
+    const before = corpusView(places, path, beforeText)
+    const after = corpusView(places, path, afterText)
+    const judged = await judge($, trigger, path, before, after, true)
+    if (judged.kind === 'checked' && judged.findings.length > 0) return { deny: gateDenyText(path, judged.findings) }
+    const answer = await run()
+    if (('deny' in answer && answer.deny !== undefined) || ('isError' in answer && answer.isError === true)) return answer
+    if (judged.kind === 'unchecked') return tell(answer, gateUncheckedText(path, judged.problem))
+    const state = await gateStateOf($)
+    // Text that was there unchecked before this change stays for the backstop.
+    if ((state.files[path]?.text ?? '') === before) await keepChecked($, places, state, path, after)
+    if (judged.kind === 'checked') state.overrides = state.overrides.filter(one => !judged.used.includes(one))
+    await saveGate($, state)
+    return answer
+  } finally {
+    gateBusy.splice(gateBusy.indexOf(path), 1)
+  }
+}
+
+/** Moves a file's snapshot to the text checked; its stamp only when the file holds exactly that, else the backstop looks again. */
+async function keepChecked($: EngineInterface, places: GatePlaces, state: GateState, path: string, checked: string): Promise<void> {
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  const text = await $.fs.read(path).catch(() => undefined)
+  const isSettled = stat !== undefined && text !== undefined && corpusView(places, path, text) === checked
+  state.files[path] = { stamp: isSettled ? stampOf(stat) : '', text: checked }
+}
+
+/** A file-editing call: one on a corpus file goes through the gate, any other straight on. */
+async function gateEdit($: EngineInterface, input: Record<string, unknown>, run: () => Promise<ToolCallResult>): Promise<ToolCallResult> {
+  const given = String(input.file_path ?? '')
+  if (!/\.md$/i.test(given)) return run()
+  const machine = await hostOf($)
+  const expanded = expandHome(given, await homeDir($))
+  const full = /^[\\/]/.test(expanded) || isWinAbsolute(expanded) ? expanded : `${await $.session.cwd()}/${expanded}`
+  const path = corpusFile(await gatePlacesOf($), machine.nativePath(full), machine.isSameDir)
+  if (path === undefined) return run()
+  const tool = String(input.tool)
+  const before = await $.fs.read(path).catch(() => undefined)
+  const after = editedText(tool, input, before)
+  if (after === undefined) return run()
+  return gated($, tool === 'Write' ? 'write' : 'edit', path, before ?? '', after, run, withContext)
+}
+
+/** A tool's result with a line more for the model to read after it. */
+function withContext(result: ToolCallResult, line: string): ToolCallResult {
+  return result.deny !== undefined ? result : ({ ...result, context: [...(result.context ?? []), line] } as ToolCallResult)
+}
+
+/** Files that changed since their last check, checked a few at a time and their snapshots moved; answers what each came to. */
+async function checkChanged($: EngineInterface, trigger: GateTrigger, paths: readonly string[], stamps: ReadonlyMap<string, string>): Promise<{ path: string; judged: Judged }[]> {
+  const places = await gatePlacesOf($)
+  const state = await gateStateOf($)
+  gateBusy.push(...paths)
+  try {
+    const done: { path: string; judged: Judged }[] = []
+    for (let at = 0; at < paths.length; at += GATE_PARALLEL) {
+      const part = paths.slice(at, at + GATE_PARALLEL).map(async path => {
+        const text = await $.fs.read(path).catch(() => undefined)
+        if (text === undefined) return
+        const after = corpusView(places, path, text)
+        const judged = await judge($, trigger, path, state.files[path]?.text ?? '', after, false)
+        if (judged.kind !== 'unchecked') state.files[path] = { stamp: stamps.get(path) ?? '', text: after }
+        done.push({ path, judged })
+      })
+      await Promise.all(part)
+    }
+    if (paths.length > 0) await saveGate($, state)
+    return done
+  } finally {
+    for (const path of paths) gateBusy.splice(gateBusy.indexOf(path), 1)
+  }
+}
+
+/** A shell command: when a corpus file changed while it ran, what it added is checked and the findings end its result. */
+async function gateCommand($: EngineInterface, run: () => Promise<ToolCallResult>): Promise<ToolCallResult> {
+  const places = await gatePlacesOf($)
+  const before = await gateStamps($, places)
+  const result = await run()
+  if (result.deny !== undefined || result.isReadOnly === true) return result
+  const stamps = await gateStamps($, places)
+  const changed = [...stamps].filter(([path, stamp]) => before.get(path) !== stamp && !gateBusy.includes(path)).map(([path]) => path)
+  let told: ToolCallResult = result
+  for (const { path, judged } of changed.length === 0 ? [] : await checkChanged($, 'command', changed, stamps)) {
+    if (judged.kind === 'unchecked') told = withContext(told, gateUncheckedText(path, judged.problem))
+    else if (judged.kind === 'checked' && judged.findings.length > 0) told = withContext(told, gateReportText(path, judged.findings))
+  }
+  return told
+}
+
+/**
+ * At a prompt: the corpus files that differ from their last checked text (a subagent, another tool, an editor, a check
+ * that failed) are checked now, and the findings and the overrides since the last prompt become notices of this prompt.
+ * With nothing changed it is five calls of the file system. After a failed check the next ones wait GATE_RETRY_MS.
+ */
+async function gateBackstop($: EngineInterface): Promise<void> {
+  const state = await gateStateOf($)
+  const notices: Notice[] = state.untold.map(one => ({ kind: 'gate-override', message: overrideNoticeText(one), fields: { ids: one.ids.join(','), count: one.ids.length } }))
+  if (notices.length > 0) {
+    state.untold = []
+    await saveGate($, state)
+  }
+  const nowMs = await $.clock.now()
+  if (gateFailedAt === undefined || nowMs - gateFailedAt >= GATE_RETRY_MS) {
+    gateFailedAt = undefined
+    const stamps = await gateStamps($, await gatePlacesOf($))
+    for (const path of Object.keys(state.files)) {
+      if (!stamps.has(path) && !(await $.fs.exists(path).catch(() => true))) delete state.files[path]
+    }
+    const changed = [...stamps].filter(([path, stamp]) => state.files[path]?.stamp !== stamp && !gateBusy.includes(path)).map(([path]) => path)
+    for (const { path, judged } of await checkChanged($, 'backstop', changed, stamps)) {
+      if (judged.kind === 'unchecked') {
+        gateFailedAt = nowMs
+        notices.push({ kind: 'instruction-gate', message: gateUncheckedText(path, judged.problem).replace('session-control instruction gate: ', ''), fields: { isChecked: false } })
+      } else if (judged.kind === 'checked') {
+        notices.push(...judged.findings.map((one): Notice => ({ kind: 'instruction-gate', message: gateNoticeText(path, one), fields: { id: one.id, finding: one.kind } })))
+      }
+    }
+  }
+  const toasts = toastBudget()
+  await deliver($, notices, toasts, 'tool')
+  toastMore($, toasts)
+}
+
+/** gate_override: records the override, logs one line per file concerned and says what the caller owes the user. */
+async function gateOverride($: EngineInterface, input: Record<string, unknown>): Promise<{ result: string } | { deny: string }> {
+  if (!isGateOn()) return { deny: `${PLUGIN}: the instruction gate is not on in this session` }
+  const state = await gateStateOf($)
+  const given = overrideOf(state, input)
+  if ('error' in given) return { deny: `${PLUGIN}: ${given.error}` }
+  recordOverride(state, given)
+  await saveGate($, state)
+  const last = given.verdicts.at(-1)
+  const findings = given.ids.flatMap(id => given.verdicts.flatMap(one => one.findings).filter(one => one.id === id).slice(-1))
+  if (last !== undefined) await gateLog($, { trigger: last.trigger, file: last.file, decision: 'overridden', findings, reason: given.reason })
+  return { result: `Override recorded for ${given.ids.join(', ')}. A refused edit, repeated unchanged, passes once for ${given.ids.length === 1 ? 'this finding' : 'these findings'}. State the override and its reason in this turn's summary.` }
 }
 
 /** The orchestrator has acknowledged finished workers' results: they show as finished; with keep they also stay for a resume. */
@@ -2324,6 +2715,12 @@ async function launch($: EngineInterface, given: LaunchInput) {
   // A resume takes what it is not given from its entry; a value given wins.
   const filled = fillFromEntry(input, reg.entries)
   const fromEntry = filledFields(input, filled)
+  // A launch inside a devcontainer: its two paths, its dir and its licence are checked before anything else runs.
+  const containerRefusal = devcontainerRefusal(filled, filled.resume_sid === undefined ? undefined : reg.entries.find(one => one.session_id === filled.resume_sid), machine.platform === 'windows')
+  if (containerRefusal !== undefined) {
+    trace($, 'guard', { tool: 'launch_worker', isOk: false, check: 'devcontainer', ...messageFields(containerRefusal, 'reason') })
+    return { deny: `${PLUGIN}: ${containerRefusal}` }
+  }
   // The prompt: the file given, or the text given; a section's block and the rules block appended when asked.
   let section: { heading: string; body: string } | undefined
   if (filled.section !== undefined) {
@@ -2424,7 +2821,7 @@ async function launch($: EngineInterface, given: LaunchInput) {
   if (resumeSid !== undefined && explicitDir !== undefined && !reg.entries.some(one => one.session_id === resumeSid)) {
     const transcript = machine.transcriptPath({ session_id: resumeSid, config_dir: explicitDir, cwd: args.dir })
     const transcriptExists = transcript !== undefined && (await $.fs.exists(transcript).catch(() => false))
-    const holderPid = transcriptExists ? await sessionHolder($, reg.facts.claude, explicitDir, resumeSid) : undefined
+    const holderPid = transcriptExists ? await sessionHolder($, reg.entries, reg.facts.claude, explicitDir, resumeSid) : undefined
     takeOver = { configDir: explicitDir, transcriptExists, ...(holderPid === undefined ? {} : { holderPid }) }
   }
   let pick: { exitCode: number; stdout: string; stderr?: string } | undefined
@@ -2455,6 +2852,13 @@ async function launch($: EngineInterface, given: LaunchInput) {
   })
   trace($, 'guard', verdict.ok ? { tool: 'launch_worker', isOk: true, configDir: verdict.configDir, resumeSid: verdict.resumeSid, ...(verdict.isTakeOver === true ? { isTakeOver: true } : {}) } : { tool: 'launch_worker', isOk: false, ...messageFields(verdict.reason, 'reason') })
   if (!verdict.ok) return { deny: `${PLUGIN}: ${verdict.reason}` }
+  // A launch inside a devcontainer needs its container running: looked for now, before anything is written or started.
+  const container = launchDevcontainer(args)
+  if (container !== undefined) {
+    const found = await findContainer(portOf($), container)
+    trace($, 'guard', { tool: 'launch_worker', isOk: found.id !== undefined, check: 'devcontainer', isContainerFound: found.id !== undefined })
+    if (found.id === undefined) return { deny: `${PLUGIN}: refused: ${noContainerText(container, found.why)}; nothing was launched` }
+  }
   if (own !== undefined) {
     trace($, 'launch.prompt', { promptFile: own.path, chars: own.composed.text.length, isInline: filled.prompt !== undefined, isSectionAdded: own.composed.isSectionAdded, isRulesAdded: own.composed.isRulesAdded, ...(own.copyOf === undefined ? {} : { isCopy: true }) })
     try {
@@ -2500,6 +2904,16 @@ function launchRefused(tool: string, answer: { deny?: string; isError?: true; te
 /** The most characters of the launch tool's refusal a launch answer quotes. */
 const LAUNCH_REASON_MAX = 500
 
+/**
+ * What a launch answer says of a worker inside a devcontainer: the devcontainer, that the pid named is the host's (with
+ * the pid inside, when the probe read one) and where its messaging socket lives. '' for a launch on the host.
+ */
+function containerNote(container: { workspace: string; config: string } | undefined, worker?: ProcFact): string {
+  if (container === undefined) return ''
+  const pids = worker === undefined ? '' : ` Pid ${worker.pid} is its pid on this host${worker.nsPid === undefined ? '' : `, ${worker.nsPid} inside the container`}.`
+  return ` It runs in a devcontainer (workspace ${container.workspace}, config ${container.config}).${pids} Its messaging socket is inside the container: a message sent to it while it runs may not arrive.`
+}
+
 /** Start the worker as a background task of the host's launch tool, find its real pid and session, register it. */
 async function spawnWorker(
   $: EngineInterface,
@@ -2521,7 +2935,19 @@ async function spawnWorker(
   const command = machine.launchCommand(args, { ...verdict, name }, files.result, files.err)
   const known = new Set(before.claude.map(one => one.pid))
   const launchedAt = await $.clock.now()
-  trace($, 'worker.start', { configDir: verdict.configDir, isConfigDirSet: verdict.isConfigInherited !== true, resultFile: files.result, errFile: files.err, timeoutMs: launchTimeoutMs(args) })
+  // A worker inside a devcontainer: the probe finds its cwd and config dir through its sessions file, under the launch's
+  // config dir (the host directory the container mounts), which is then the config dir the probe shows for it. Its line
+  // sets no CLAUDE_CONFIG_DIR: the container has its own.
+  const container = launchDevcontainer(args)
+  const containerDirs = container === undefined ? [] : [verdict.configDir]
+  trace($, 'worker.start', {
+    configDir: verdict.configDir,
+    isConfigDirSet: container === undefined && verdict.isConfigInherited !== true,
+    resultFile: files.result,
+    errFile: files.err,
+    timeoutMs: launchTimeoutMs(args),
+    ...(container === undefined ? {} : { isDevcontainer: true }),
+  })
   // The engine's own background task: its exit notification reaches the session.
   let started: Awaited<ReturnType<typeof $.tool.call>>
   try {
@@ -2541,7 +2967,7 @@ async function spawnWorker(
   }
   let worker: ProcFact | undefined
   // The launch's session name tells its worker from another launch's of the same dir, config dir and model.
-  const want = { dir: args.dir, configDir: machine.workerConfigDir(verdict, own), model: args.model, name }
+  const want = { dir: args.dir, configDir: container === undefined ? machine.workerConfigDir(verdict, own) : verdict.configDir, model: args.model, name }
   // The tool's answer: a refusal (the permission mode, a settings hook, another plugin) or an error. Most come before the
   // command runs, but one can come after it ran (another plugin withholding the result, an interruption): one probe,
   // never repeated, looks for a worker with this launch's name. Found, the launch goes on as one that ran, and its answer
@@ -2549,7 +2975,7 @@ async function spawnWorker(
   const refused = launchRefused(machine.launchTool, started)
   let refusalNote = ''
   if (refused !== undefined) {
-    const facts = await probe($, entries, [verdict.configDir]).catch((err: unknown) => {
+    const facts = await probe($, entries, [verdict.configDir], containerDirs).catch((err: unknown) => {
       traceError($, 'worker.refused', err)
       return undefined
     })
@@ -2568,7 +2994,7 @@ async function spawnWorker(
   try {
     for (let attempt = 0; attempt < LAUNCH_FIND_TRIES && worker === undefined && (await $.clock.now()) - searchFrom < LAUNCH_FIND_SEC * 1000; attempt++) {
       await machine.pause(port, 2)
-      const facts = await probe($, entries, [verdict.configDir])
+      const facts = await probe($, entries, [verdict.configDir], containerDirs)
       worker = await machine.findNewWorker(port, facts, want, known, launchedAt)
     }
   } finally {
@@ -2584,7 +3010,7 @@ async function spawnWorker(
         `Started in the background, but no claude process for it appeared within ${LAUNCH_FIND_SEC} s: it is not registered yet. ` +
         `Check it with list_sessions: while it runs unregistered it is an orphan row (cwd ${args.dir}); the mod's poll registers it as soon as it finds it ` +
         `(up to ${LATE_LAUNCH_SEC / 60} min after the launch), and its entry then takes the orphan row's place. ` +
-        `If neither row appears, it did not start: read ${files.err}. Result: ${files.result}.${warningLines}`,
+        `If neither row appears, it did not start: read ${files.err}. Result: ${files.result}.${containerNote(container)}${warningLines}`,
     }
   }
   // The engine writes the session file shortly after the process starts: read it again until it is there. Its name
@@ -2592,7 +3018,8 @@ async function spawnWorker(
   // A resume knows its session id and waits as long for the file to name that session: a resumed session's engine
   // writes the file once it has loaded the transcript, seconds later on a long one. When it is still not there, the
   // entry is written without the socket and the poll adds it once the file names it (fillInboxes).
-  const sessionPath = `${verdict.configDir}/sessions/${worker.pid}.json`
+  // A worker inside a container has the file under its pid inside (the probe's nsPid).
+  const sessionPath = `${verdict.configDir}/sessions/${sessionsPid(worker)}.json`
   const resumeSid = verdict.resumeSid
   let sessionId = resumeSid ?? ''
   let fromFile: ReturnType<typeof sessionFileFacts> = {}
@@ -2631,7 +3058,7 @@ async function spawnWorker(
           `Neither its sessions file (${sessionPath}) nor its result file (${files.result}) holds a session id yet. ` +
           `The mod's poll reads them again and registers the worker as soon as one of them holds it (up to ${LATE_LAUNCH_SEC / 60} min after the launch): ` +
           `from the sessions file while it runs, from the result file once it has ended. Until then it is not registered: while it runs it is an orphan row in list_sessions (cwd ${args.dir}). ` +
-          `Errors: ${files.err}.${refusalNote}${warningLines}`,
+          `Errors: ${files.err}.${containerNote(container, worker)}${refusalNote}${warningLines}`,
       }
     }
     await refresh($)
@@ -2639,11 +3066,11 @@ async function spawnWorker(
     return {
       result:
         `Worker pid ${worker.pid} started and ended before its sessions file could be read: session ${ended.sessionId} (from its result file), config_dir ${verdict.configDir}, ${endedNote}, outcome ${ended.outcome.kind}. ` +
-        `Name: ${name}; socket: none. Result: ${files.result}; errors: ${files.err}.${refusalNote}${warningLines}`,
+        `Name: ${name}; socket: none. Result: ${files.result}; errors: ${files.err}.${containerNote(container, worker)}${refusalNote}${warningLines}`,
     }
   }
   const inbox = { name: fromFile.name ?? name, ...(fromFile.socketPath === undefined ? {} : { socketPath: fromFile.socketPath }) }
-  const entry = newRegistryEntry(args, verdict, worker.pid, sessionId, files, inbox, Math.floor(launchedAt / 1000), prompt)
+  const entry = newRegistryEntry(args, verdict, worker.pid, sessionId, files, inbox, Math.floor(launchedAt / 1000), prompt, worker.nsPid)
   // A missing registry starts as an empty one, as REGISTER_SCRIPT starts it.
   const mode = registerMode(verdict)
   const failed = await editRegistry($, async text => resumeGone(text, sessionId, mode) ?? registerEntry(text, entry, mode), freshText('headless-sessions.json'))
@@ -2660,7 +3087,7 @@ async function spawnWorker(
   const entryNote = fromEntry.length === 0 ? '' : ` From the entry: ${fromEntry.join(', ')}.`
   const takeOverNote = verdict.isTakeOver === true ? ' Taken over: the session had no registry entry.' : ''
   return {
-    result: `Launched pid ${worker.pid}, session ${sessionId}, config_dir ${verdict.configDir}, ${note}. Name: ${inbox.name}; socket: ${inbox.socketPath ?? 'none'}. Result: ${files.result}; errors: ${files.err}.${pidNote}${promptNote}${entryNote}${takeOverNote}${launchRun.licenceNote ?? ''}${refusalNote}${warningLines}`,
+    result: `Launched pid ${worker.pid}, session ${sessionId}, config_dir ${verdict.configDir}, ${note}. Name: ${inbox.name}; socket: ${inbox.socketPath ?? 'none'}. Result: ${files.result}; errors: ${files.err}.${containerNote(container, worker)}${pidNote}${promptNote}${entryNote}${takeOverNote}${launchRun.licenceNote ?? ''}${refusalNote}${warningLines}`,
   }
 }
 
@@ -2692,7 +3119,8 @@ async function stopWorker($: EngineInterface, id: unknown, reason: unknown) {
   let report: StopReport | undefined
   let failure: string | undefined
   try {
-    report = await machine.stopProcessTree(portOf($), { pid, start })
+    const container = entryDevcontainer(entry)
+    report = await machine.stopProcessTree(portOf($), { pid, start, ...(container === undefined ? {} : { devcontainer: container }) })
   } catch (err) {
     traceError($, 'stop_worker', err)
     failure = errorText(err)
@@ -3111,7 +3539,8 @@ async function activate($: EngineInterface): Promise<void> {
         'rules appends the standard rules block when the prompt lacks the items the guard checks. ' +
         'The sign-off guard reads only the prompt as given (the text, or the prompt_file as read); the section block and the rules block are appended after it and never read by it. ' +
         'config_dir runs a fresh launch under a discovered licence (list_licences) instead of the licence picker; with resume_sid of a session no entry has it takes that session over (registered, then resumed). ' +
-        'session_name names the session (its folder name, for a session reused across units of work) in place of a generated worker name.',
+        'session_name names the session (its folder name, for a session reused across units of work) in place of a generated worker name. ' +
+        'devcontainer_workspace and devcontainer_config (together; Linux host only) run the worker inside that running devcontainer, with config_dir the host licence directory it mounts; a resume of such a worker runs there again.',
       inputSchema: LAUNCH_SCHEMA as unknown as Record<string, unknown>,
     })
     await $.tool.register({
@@ -3257,6 +3686,7 @@ async function startSession($: EngineInterface, sessionCwd: string): Promise<voi
     if (earlier !== config.orchestratorDir) await update($, boardDir, () => config.orchestratorDir)
     await activate($)
     isGuarded = true
+    if (config.instructionGate) await armGate($).catch((err: unknown) => traceError($, 'gate.start', err))
   }
 }
 
@@ -3378,6 +3808,10 @@ export const register: Register = (on, options) => {
   host = undefined
   temp = undefined
   isGuarded = false
+  gateLoading = undefined
+  isGateArmed = false
+  gateBusy = []
+  gateFailedAt = undefined
   noticeState = undefined
   noticeKey = undefined
   noticeSaved = ''
@@ -3436,6 +3870,8 @@ export const register: Register = (on, options) => {
     modSource: String(options.modSource ?? ''),
     lockDirs: String(options.lockDirs ?? ''),
     licenceDirs: String(options.licenceDirs ?? ''),
+    instructionGate: options.instructionGate === true,
+    instructionGateModel: String(options.instructionGateModel ?? '').trim() || GATE_MODEL_DEFAULT,
     desktopPaneScroll: desktopPaneScroll(options.desktopPaneScroll),
     desktopStyle: desktopStyle(options.desktopStyle),
     desktopIcons: desktopIcons(options.desktopIcons),
@@ -3520,6 +3956,8 @@ export const register: Register = (on, options) => {
       const isInTime = await promptHarvest($, notice)
       trace($, 'prompt.harvest', { isInTime, ms: (await $.clock.now()) - startedAt })
     }
+    // A corpus change the gate has not checked is checked now, so its findings ride on this prompt; only then is it held.
+    if (isGateOn()) await gateBackstop($).catch((err: unknown) => traceError($, 'gate.backstop', err))
     // The completion notes the polls harvested ride on the next prompt, whatever started it.
     let notes: string[] = []
     if ((await read($, pendingNotes)).length > 0) {
@@ -3578,7 +4016,7 @@ export const register: Register = (on, options) => {
     ),
   ).catch(($, e, next) => {
     traceError($, 'open_point', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: open_point failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('open_point', next.error)}` }
   })
 
   on('tool.call', { tool: QUEUE_TOOL }, ($, e) =>
@@ -3590,14 +4028,14 @@ export const register: Register = (on, options) => {
     }),
   ).catch(($, e, next) => {
     traceError($, 'queue_task', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: queue_task failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('queue_task', next.error)}` }
   })
 
   on('tool.call', { tool: DECISION_TOOL }, ($, e) =>
     tracedTool($, 'record_decision', e, ['section', 'id'], () => recordDecision($, plain(e))),
   ).catch(($, e, next) => {
     traceError($, 'record_decision', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: record_decision failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('record_decision', next.error)}` }
   })
 
   on('tool.call', { tool: ACK_TOOL }, ($, e) => {
@@ -3608,7 +4046,7 @@ export const register: Register = (on, options) => {
     })
   }).catch(($, e, next) => {
     traceError($, 'acknowledge_workers', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: acknowledge_workers failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('acknowledge_workers', next.error)}` }
   })
 
   on('tool.call', { tool: RETIRE_TOOL }, ($, e) => {
@@ -3620,7 +4058,7 @@ export const register: Register = (on, options) => {
     })
   }).catch(($, e, next) => {
     traceError($, 'retire_workers', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: retire_workers failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('retire_workers', next.error)}` }
   })
 
   on('tool.call', { tool: CLOSE_TOOL }, ($, e) => {
@@ -3633,19 +4071,19 @@ export const register: Register = (on, options) => {
     })
   }).catch(($, e, next) => {
     traceError($, 'close_worker', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: close_worker failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('close_worker', next.error)}` }
   })
 
   // The section headings are the orchestrator's own free text: the trace keeps no call field and the answer's length only.
   on('tool.call', { tool: ARCHIVE_TOOL }, ($, e) => tracedTool($, 'archive_decisions', e, [], () => archiveSections($, plain(e).sections), true)).catch(($, e, next) => {
     traceError($, 'archive_decisions', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: archive_decisions failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('archive_decisions', next.error)}` }
   })
 
   // The reason is free text: the trace keeps the session id and the answer's length only.
   on('tool.call', { tool: STOP_TOOL }, ($, e) => tracedTool($, 'stop_worker', e, ['session_id'], () => stopWorker($, plain(e).session_id, plain(e).reason), true)).catch(($, e, next) => {
     traceError($, 'stop_worker', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: stop_worker failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('stop_worker', next.error)}` }
   })
 
   // The sign-off guard (guard.ts): in the orchestrator directory's own session only, a Bash or PowerShell command that
@@ -3663,60 +4101,84 @@ export const register: Register = (on, options) => {
     return hit === undefined ? next(e) : { deny: signoffDenyText(tool, hit) }
   })
 
+  // The instruction gate (gate.ts), in the orchestrator directory's own session only and never on the mod's own calls. A
+  // gate that fails lets the call through: the backstop finds the change at the next prompt.
+  on('tool.call', { tool: EDIT_TOOLS }, async ($, e, next) => {
+    if (!isGateOn() || next.origin.plugin === PLUGIN) return next(e)
+    return gateEdit($, plain(e), () => next(e))
+  }).catch(($, e, next) => {
+    traceError($, 'gate.edit', next.error?.message ?? next.error?.kind)
+    return next(e)
+  })
+
+  on('tool.call', { tool: SIGNOFF_TOOLS }, async ($, e, next) => {
+    if (!isGateOn() || next.origin.plugin === PLUGIN) return next(e)
+    return gateCommand($, () => next(e))
+  }).catch(($, e, next) => {
+    traceError($, 'gate.command', next.error?.message ?? next.error?.kind)
+    return next(e)
+  })
+
+  // The reason is free text: the trace keeps the answer's length only.
+  on('tool.call', { tool: GATE_TOOL }, ($, e) => tracedTool($, 'gate_override', e, [], () => gateOverride($, plain(e)), true)).catch(($, e, next) => {
+    traceError($, 'gate_override', next.error?.message ?? next.error?.kind)
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('gate_override', next.error)}` }
+  })
+
   // The inspection tools: read-only; their answers reach the trace as a length only.
   on('tool.call', { tool: LIST_TOOL }, ($, e) => tracedTool($, 'list_sessions', e, ['include_finished'], () => listSessions($, plain(e).include_finished !== false), true)).catch(($, e, next) => {
     traceError($, 'list_sessions', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: list_sessions failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('list_sessions', next.error)}` }
   })
 
   on('tool.call', { tool: RESULT_TOOL }, ($, e) => tracedTool($, 'read_result', e, ['session_id', 'max_chars'], () => readResult($, plain(e).session_id, plain(e).max_chars), true)).catch(($, e, next) => {
     traceError($, 'read_result', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: read_result failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('read_result', next.error)}` }
   })
 
   on('tool.call', { tool: TAIL_TOOL }, ($, e) => tracedTool($, 'worker_tail', e, ['session_id', 'lines'], () => workerTail($, plain(e).session_id, plain(e).lines), true)).catch(($, e, next) => {
     traceError($, 'worker_tail', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: worker_tail failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('worker_tail', next.error)}` }
   })
 
   on('tool.call', { tool: WRITES_TOOL }, ($, e) => tracedTool($, 'session_writes', e, ['session_id'], () => sessionWrites($, plain(e).session_id), true)).catch(($, e, next) => {
     traceError($, 'session_writes', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: session_writes failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('session_writes', next.error)}` }
   })
 
   on('tool.call', { tool: SNAPSHOT_TOOL }, ($, e) => tracedTool($, 'panel_snapshot', e, ['detail'], () => panelSnapshot($, plain(e).detail), true)).catch(($, e, next) => {
     traceError($, 'panel_snapshot', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: panel_snapshot failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('panel_snapshot', next.error)}` }
   })
 
   on('tool.call', { tool: AUDIT_TOOL }, ($, e) => tracedTool($, 'audit_state', e, [], () => auditState($), true)).catch(($, e, next) => {
     traceError($, 'audit_state', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: audit_state failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('audit_state', next.error)}` }
   })
 
   on('tool.call', { tool: DIGEST_TOOL }, ($, e) => tracedTool($, 'turn_digest', e, [], () => turnDigest($), true)).catch(($, e, next) => {
     traceError($, 'turn_digest', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: turn_digest failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('turn_digest', next.error)}` }
   })
 
   // The licence tools: they read directory listings and file presence (and the usage probe's two figures); their
   // answers reach the trace as a length only.
   on('tool.call', { tool: LICENCES_TOOL }, ($, e) => tracedTool($, 'list_licences', e, [], () => listLicences($), true)).catch(($, e, next) => {
     traceError($, 'list_licences', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: list_licences failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('list_licences', next.error)}` }
   })
 
   on('tool.call', { tool: USAGE_TOOL }, ($, e) => tracedTool($, 'probe_licence_usage', e, ['config_dir'], () => probeLicenceUsage($, plain(e).config_dir), true)).catch(($, e, next) => {
     traceError($, 'probe_licence_usage', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: probe_licence_usage failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('probe_licence_usage', next.error)}` }
   })
 
   // The launch's fields are paths, names, numbers and switches; the title and the section are free text and stay out
   // (the title's slug is in the run's file names); the prompt, inline or in its file, never reaches the trace.
-  const LAUNCH_FIELDS = ['dir', 'prompt_file', 'model', 'effort', 'need', 'resume_sid', 'timeout_minutes', 'rules', 'config_dir', 'session_name'] as const
+  const LAUNCH_FIELDS = ['dir', 'prompt_file', 'model', 'effort', 'need', 'resume_sid', 'timeout_minutes', 'rules', 'config_dir', 'session_name', 'devcontainer_workspace', 'devcontainer_config'] as const
   on('tool.call', { tool: TOOL }, ($, e) => tracedTool($, 'launch_worker', e, LAUNCH_FIELDS, () => launch($, e as unknown as LaunchInput))).catch(($, e, next) => {
     traceError($, 'launch_worker', next.error?.message ?? next.error?.kind)
-    return next.called ? next(e) : { deny: `${PLUGIN}: launch_worker guard failed` }
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('launch_worker guard', next.error)}` }
   })
 
   // A wheel tick over a box that has more rows scrolls that box. The panel itself scrolls only when the room is
