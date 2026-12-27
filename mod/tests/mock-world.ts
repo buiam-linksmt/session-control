@@ -240,7 +240,10 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
     if (world.unreadable.has(real(worldPath(e.path)))) throw new Error(`EFBIG ${worldPath(e.path)}`)
     const text = files.get(real(worldPath(e.path)))
     if (text === undefined) throw new Error(`ENOENT ${worldPath(e.path)}`)
-    return { value: text }
+    // A range of bytes, as the engine reads one (the record's end, a file over the read cap).
+    const { offset, length } = e as { offset?: number; length?: number }
+    if (offset === undefined && length === undefined) return { value: text }
+    return { value: new TextDecoder().decode(new TextEncoder().encode(text).slice(offset ?? 0, (offset ?? 0) + (length ?? Infinity))) }
   })
   on('fs.write', ($, e) => {
     write(worldPath(e.path), e.text, 'fs.write')
@@ -254,7 +257,7 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
     const base = { mtimeMs: NOW_MS, isLink: links.has(path) }
     const realPath = (e as { resolve?: boolean }).resolve === true ? { realPath: target } : {}
     if (world.fifos.has(target)) return { value: { ...base, kind: 'other', size: 0, ...realPath } as FsStat }
-    if (files.has(target)) return { value: { ...base, kind: 'file', size: (files.get(target) ?? '').length, ...realPath } as FsStat }
+    if (files.has(target)) return { value: { ...base, kind: 'file', size: new TextEncoder().encode(files.get(target) ?? '').length, ...realPath } as FsStat }
     if (isDir(path) || target === '/' || [HOME, ORCH, '/w', '/w/work'].includes(target)) return { value: { ...base, kind: 'dir', size: 0, ...realPath } as FsStat }
     // A link that leads nowhere is `other`, as the engine says it, with no realPath.
     if (links.has(path)) return { value: { ...base, kind: 'other', size: 0 } as FsStat }

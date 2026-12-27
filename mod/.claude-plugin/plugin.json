@@ -85,6 +85,12 @@
       "description": "Check what an edit adds to the orchestrator's instruction corpus (its CLAUDE.md, the model matrix, the user-level CLAUDE.md, the memory notes, the Standing decisions) with one model call per changed file: text that restates, contradicts or is overtaken by a rule already there is refused, and gate_override lets a finding judged wrong pass once with a reason. Every decision goes to gate-log.jsonl in the orchestrator directory. Off: no check, no gate_override tool.",
       "default": true
     },
+    "unitRecord": {
+      "type": "boolean",
+      "title": "Orchestrator record",
+      "description": "Append what the orchestrator is asked, does and answers to unit-record.jsonl in the orchestrator directory as it happens, one JSON line each, redacted and shortened, every turn tagged with the units of work (sections of agreed-decisions.md) it concerns, with the hits of a few mechanical rule checks; past 5 MB the file is renamed with its date. The unit_record tool reads it back. Off: nothing is written, no unit_record tool.",
+      "default": true
+    },
     "instructionGateModel": {
       "type": "string",
       "title": "Instruction gate model",

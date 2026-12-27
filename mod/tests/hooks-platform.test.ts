@@ -563,6 +563,7 @@ describe('debug trace', () => {
         notices: 'on',
         instructionGate: true,
         instructionGateModel: 'claude-sonnet-5-6',
+        unitRecord: false,
         desktopPaneScroll: 'spare',
         desktopStyle: 'tint-soft',
         desktopIcons: 'text',

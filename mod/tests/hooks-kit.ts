@@ -34,7 +34,8 @@ export function withoutFinishedOpen(context: readonly unknown[] | undefined): un
 }
 
 export const PICKER = '/fixture/bin/pick --need {need}'
-export const OPTIONS = { orchestratorDir: ORCH_DIR, registryPath: '~/.claude/headless-sessions.json', completionWrites: true, licencePickCommand: PICKER }
+// The orchestrator's record is off here: these files pin the commands, reads and writes of the other features (record.test.ts tests it).
+export const OPTIONS = { orchestratorDir: ORCH_DIR, registryPath: '~/.claude/headless-sessions.json', completionWrites: true, licencePickCommand: PICKER, unitRecord: false }
 export const TOOL = 'mcp__session-control__launch_worker'
 export const QUEUE_TEXT = JSON.stringify({ tasks: [{ id: 'q1', status: 'queued', title: 'Queued one' }, { id: 'q2', status: 'done', title: 'Finished' }] })
 // The task queue the fixture serves; a test that serves another puts QUEUE_TEXT back.

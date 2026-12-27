@@ -13,9 +13,10 @@
 type Word = { text: string; isExpanded: boolean; isQuoted: boolean }
 /**
  * A segment's words and output redirections; `isPiped` when a single `|` ends it (its output feeds the next segment),
- * `isSubstitution` when it sits inside a `$(...)`, `hereStrings` the words after a `<<<` (also among its words).
+ * `isSubstitution` when it sits inside a `$(...)`, `hereStrings` the words after a `<<<` (also among its words),
+ * `groups` the numbers of the parentheses open around it, outermost first.
  */
-type Segment = { words: Word[]; outputs: Word[]; isPiped: boolean; isSubstitution: boolean; hereStrings: string[] }
+type Segment = { words: Word[]; outputs: Word[]; isPiped: boolean; isSubstitution: boolean; hereStrings: string[]; groups: number[] }
 
 /**
  * The words of a command line, split into segments at `;`, `&&`, `||`, `|`, `&`, line breaks and parentheses, with the
@@ -37,6 +38,8 @@ function segmentsOf(command: string, isPowerShell: boolean): Segment[] {
   let pendingHere = false
   // Per open parenthesis: whether it opened a `$(...)`.
   const parens: boolean[] = []
+  const groups: number[] = []
+  let opened = 0
   const escape = isPowerShell ? '`' : '\\'
   const flush = () => {
     if (!isWord) return
@@ -58,7 +61,7 @@ function segmentsOf(command: string, isPowerShell: boolean): Segment[] {
     flush()
     pendingOutput = false
     pendingHere = false
-    if (words.length > 0 || outputs.length > 0) segments.push({ words, outputs, isPiped, isSubstitution: parens.includes(true), hereStrings })
+    if (words.length > 0 || outputs.length > 0) segments.push({ words, outputs, isPiped, isSubstitution: parens.includes(true), hereStrings, groups: [...groups] })
     words = []
     outputs = []
     hereStrings = []
@@ -118,8 +121,14 @@ function segmentsOf(command: string, isPowerShell: boolean): Segment[] {
       }
       const isSubstitutionOpen = char === '(' && word.endsWith('$')
       endSegment(char === '|' && next !== '|')
-      if (char === '(') parens.push(isSubstitutionOpen)
-      if (char === ')') parens.pop()
+      if (char === '(') {
+        parens.push(isSubstitutionOpen)
+        groups.push(++opened)
+      }
+      if (char === ')') {
+        parens.pop()
+        groups.pop()
+      }
       if ((char === '|' || char === '&') && next === char) at++
       continue
     }
@@ -495,4 +504,86 @@ export function signoffDenyText(tool: string, hit: SignoffHit): string {
     "itself: this repository's rules give pushes and resets to workers, and this one needs the user's go-ahead in this conversation, which the mod cannot see. " +
     'Raise an open point for the go-ahead; with it the user runs the step or says how.'
   )
+}
+
+// ---------------------------------------------------------------- the commands a line runs (the record's checks)
+
+/**
+ * One command a command line runs: its name as compared, its arguments, the files its output is redirected to, the
+ * directories of the `cd`s in force before it (as written, outermost first) and the inline code an interpreter gets.
+ */
+export type RunCommand = { name: string; args: string[]; outputs: string[]; dirs: string[]; script: string }
+
+/** What `timeout 60` or `nice -n 10` leaves before its command. */
+const PREFIX_NUMBER = /^\d+(\.\d+)?[smhd]?$/
+const CHANGE_DIR = /^(cd|chdir|pushd|set-location|sl|push-location)$/
+const BACK_DIR = /^(popd|pop-location)$/
+
+/** commandOf, past the number a prefix such as `timeout 60` takes. */
+function commandPast(segment: Segment): { name: string; args: string[] } {
+  let one = commandOf(segment)
+  while (PREFIX_NUMBER.test(one.name) && one.args.length > 0) {
+    one = commandOf({ ...segment, words: one.args.map(text => ({ text, isExpanded: false, isQuoted: false })) })
+  }
+  return one
+}
+
+/**
+ * The commands a Bash or PowerShell command line runs, by its text, read as signoffVerdict reads it: substitutions,
+ * `sh -c`, `eval`, `powershell -Command` and a heredoc or here-string a shell reads are code; quoted arguments and
+ * other heredocs are text. A `cd` counts for the commands after it, inside its own parentheses only.
+ */
+export function commandsOf(command: string, dialect: 'bash' | 'powershell', dirs: readonly string[] = [], depth = 0): RunCommand[] {
+  if (depth > 3) return []
+  const isPowerShell = dialect === 'powershell'
+  const { text, heredocs } = isPowerShell ? { text: command, heredocs: [] } : cutHeredocs(command)
+  const segments = segmentsOf(text, isPowerShell)
+  const found: RunCommand[] = []
+  const nested = (code: string, kind: 'bash' | 'powershell', from: readonly string[]) => found.push(...commandsOf(code, kind, from, depth + 1))
+  if (!isPowerShell) for (const inner of substitutionsOf(text)) nested(inner, 'bash', dirs)
+  const scopes: { group: number; dirs: string[] }[] = [{ group: 0, dirs: [...dirs] }]
+  for (const [index, segment] of segments.entries()) {
+    // A Bash substitution was read above.
+    if (!isPowerShell && segment.isSubstitution) continue
+    let kept = 0
+    while (kept < segment.groups.length && scopes[kept + 1]?.group === segment.groups[kept]) kept++
+    scopes.length = kept + 1
+    for (const group of segment.groups.slice(kept)) scopes.push({ group, dirs: [...(scopes.at(-1)?.dirs ?? [])] })
+    const scope = scopes.at(-1) as { dirs: string[] }
+    const { name, args } = commandPast(segment)
+    const isInterpreter = INTERPRETERS.test(name)
+    const scripts: string[] = []
+    const codeAt = args.findIndex(arg => (isInterpreter ? /^(-c|-e|-p|--eval|--print|-r)$/ : /^(-[a-z]*c|-command|\/c|\/k)$/i).test(arg))
+    const code = codeAt < 0 ? '' : (args[codeAt + 1] ?? '')
+    if (isInterpreter && code !== '') scripts.push(code)
+    for (const heredoc of heredocs.filter(one => segment.words.some(word => word.text === one.mark))) {
+      if (!heredoc.isQuoted) for (const inner of substitutionsOf(heredoc.body, true)) nested(inner, 'bash', scope.dirs)
+      const feed = feedOf(segments, index).kind
+      if (feed === 'code') nested(heredoc.body, 'bash', scope.dirs)
+      if (feed === 'script') scripts.push(heredoc.body)
+    }
+    for (const fed of segment.hereStrings) {
+      const feed = feedOf(segments, index).kind
+      if (feed === 'code') nested(fed, 'bash', scope.dirs)
+      if (feed === 'script') scripts.push(fed)
+    }
+    found.push({ name, args, outputs: segment.outputs.map(one => one.text), dirs: [...scope.dirs], script: scripts.join('\n') })
+    if (name === 'eval') nested(args.join(' '), 'bash', scope.dirs)
+    else if (SHELLS.test(name) && code !== '') nested(code, 'bash', scope.dirs)
+    else if (POWERSHELLS.test(name) && code !== '') nested(args.slice(codeAt + 1).join(' '), 'powershell', scope.dirs)
+    if (CHANGE_DIR.test(name)) scope.dirs.push(args.find(arg => arg === '-' || !arg.startsWith('-')) ?? '~')
+    if (BACK_DIR.test(name)) scope.dirs.push('-')
+  }
+  return found
+}
+
+/** A git command's `-C` directories, its subcommand and that one's arguments. */
+export function gitCall(args: readonly string[]): { dirs: string[]; sub: string; rest: string[] } {
+  const dirs: string[] = []
+  let at = 0
+  while (at < args.length && (args[at] ?? '').startsWith('-')) {
+    if (args[at] === '-C') dirs.push(args[at + 1] ?? '')
+    at += GIT_OPTION_WITH_VALUE.test(args[at] ?? '') ? 2 : 1
+  }
+  return { dirs, sub: args[at] ?? '', rest: args.slice(at + 1) }
 }

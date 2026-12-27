@@ -104,6 +104,35 @@ import {
   without,
 } from './gate'
 import type { Finding, GatePlaces, GateState, GateTrigger, RawFinding } from './gate'
+import {
+  RECORD_FILE,
+  RECORD_MAX_BYTES,
+  RECORD_TAIL_BYTES,
+  UNIT_RECORD_CHARS,
+  UNIT_RECORD_SCHEMA,
+  callOutcome,
+  checkFields,
+  isCounted,
+  lastTurn,
+  namedSessions,
+  namedUnits,
+  noteUnits,
+  noticeFields,
+  parseRecord,
+  promptFields,
+  promptSource,
+  recordTool,
+  replyFields,
+  rotatedFiles,
+  rotatedName,
+  sessionUnits,
+  toolFields,
+  turnFields,
+  unitRecordText,
+} from './record'
+import type { CallOutcome, LineKind, RecordLine, Seen } from './record'
+import { turnChecks } from './record-checks'
+import type { CheckPlaces } from './record-checks'
 import { findSecrets, secretScanLine, tallyFromAnswer, tallyOf } from './secrets'
 import { hasSignoffBlock, isSkillTest, promptLint, signoffLint } from './lint'
 import type { StandingRead } from './lint'
@@ -308,6 +337,8 @@ const STOP_TOOL = 'mcp__session-control__stop_worker'
 const DIGEST_TOOL = 'mcp__session-control__turn_digest'
 const LICENCES_TOOL = 'mcp__session-control__list_licences'
 const USAGE_TOOL = 'mcp__session-control__probe_licence_usage'
+/** As a pattern, like GATE_TOOL: the tool is there only where the unitRecord option is on. */
+const RECORD_TOOL = /^mcp__session-control__unit_record$/
 /** As a pattern: the engine's generated tool types name this tool only where the instructionGate option is on. */
 const GATE_TOOL = /^mcp__session-control__gate_override$/
 /** The engine's file-editing tools that can write a corpus file (NotebookEdit writes notebooks only). */
@@ -362,6 +393,8 @@ type Config = {
   /** The instruction gate (gate.ts), and the model it asks. */
   instructionGate: boolean
   instructionGateModel: string
+  /** The orchestrator's record (record.ts). */
+  unitRecord: boolean
   /** How the desktop panel lets its sections scroll (core.ts desktopPaneScroll); an unknown value counts as `spare`. */
   desktopPaneScroll: DesktopPaneScroll
   /** The look of the desktop panel's `sections` view (core.ts desktopStyle); an unknown value counts as `tint-soft`. */
@@ -397,6 +430,7 @@ let config: Config = {
   licenceDirs: '',
   instructionGate: false,
   instructionGateModel: GATE_MODEL_DEFAULT,
+  unitRecord: false,
   desktopPaneScroll: 'spare',
   desktopStyle: DESKTOP_STYLE_DEFAULT,
   desktopIcons: 'text',
@@ -496,6 +530,17 @@ let gateLoading: Promise<GateState> | undefined
 let isGateArmed = false
 let gateBusy: string[] = []
 let gateFailedAt: number | undefined
+/**
+ * The orchestrator's record of this load (record.ts): its writes, one after the other; whether the file's end was read
+ * and its tool registered; the file's size as last known; the running turn, and the units of the turn before it.
+ */
+let recordChain: Promise<void> = Promise.resolve()
+let isRecordLoaded = false
+let isRecordArmed = false
+let recordSize = 0
+type OpenTurn = { id: string; seen: Seen[]; written: number; named: string[]; reads: Record<string, number> }
+let recordTurn: OpenTurn | undefined
+let recordUnits: string[] = []
 /**
  * The notices' debounce state of this load (notices.ts), read from $.store at its first use under the orchestrator
  * directory's key and written back when it changes; `noticeSaved` is the text last written. A store that cannot be read
@@ -2497,6 +2542,218 @@ async function gateOverride($: EngineInterface, input: Record<string, unknown>):
   return { result: `Override recorded for ${given.ids.join(', ')}. A refused edit, repeated unchanged, passes once for ${given.ids.length === 1 ? 'this finding' : 'these findings'}. State the override and its reason in this turn's summary.` }
 }
 
+// ---------------------------------------------------------------- the orchestrator's record (record.ts)
+// What the main agent is asked, does and answers in the orchestrator directory's own session, one line per event in
+// unit-record.jsonl. The lines are written one after the other (recordJob); a tool call and a turn's end wait for theirs,
+// a prompt does not. Nothing here fails the event it records.
+
+const isRecordOn = () => isGuarded && config.unitRecord
+
+/** Registers unit_record. */
+async function armRecord($: EngineInterface): Promise<void> {
+  if (isRecordArmed) return
+  isRecordArmed = true
+  await $.tool.register({
+    name: 'unit_record',
+    description:
+      "Read-only. The orchestrator's record (unit-record.jsonl and its rotated files) as text, oldest first: the prompts, the notices, the main agent's tool calls, its replies and the hits of the mechanical checks, turn by turn with the units of work each turn is tagged with. " +
+      'unit answers the turns of one section of agreed-decisions.md, since those from a date on; past max_chars the oldest text is cut and the cut said. Texts are redacted and shortened; the file holds them longer.',
+    inputSchema: UNIT_RECORD_SCHEMA as unknown as Record<string, unknown>,
+  })
+}
+
+/** One piece of work on the record, after those before it and once the file's end was read; a failure is traced. */
+function recordJob($: EngineInterface, where: string, work: (nowMs: number) => Promise<void>): Promise<void> {
+  recordChain = recordChain
+    .then(async () => {
+      if (!isRecordLoaded) await loadRecord($)
+      await work(await $.clock.now())
+    })
+    .catch((err: unknown) => traceError($, `record.${where}`, err))
+  return recordChain
+}
+
+/** Where the record stood before this load: its size, the last closed turn's units and a turn whose end was missed. */
+async function loadRecord($: EngineInterface): Promise<void> {
+  isRecordLoaded = true
+  const path = orchPath(RECORD_FILE)
+  recordSize = (await $.fs.stat(path).catch(() => undefined))?.size ?? 0
+  if (recordSize === 0) return
+  const offset = Math.max(0, recordSize - RECORD_TAIL_BYTES)
+  const text = await $.fs.read(path, { offset, length: RECORD_TAIL_BYTES }).catch(() => '')
+  // A line torn by a crash has no line end: the next line starts on its own.
+  if (text !== '' && !text.endsWith('\n')) await appendLog($, path, [''], true)
+  const last = lastTurn(parseRecord(text))
+  recordUnits = last.units
+  if (last.open !== undefined) recordTurn = { id: last.open.id, seen: last.open.lines.map(line => ({ line })), written: last.open.lines.length, named: last.open.named, reads: {} }
+}
+
+/** The running turn; an event outside one (a turn the engine continued without a prompt) opens it. */
+function openTurn(nowMs: number): OpenTurn {
+  recordTurn ??= newTurn(nowMs)
+  return recordTurn
+}
+
+/** The clock time the last turn id was made of: two prompts in one millisecond still get two ids. */
+let lastTurnMs = 0
+function newTurn(nowMs: number): OpenTurn {
+  lastTurnMs = Math.max(nowMs, lastTurnMs + 1)
+  return { id: lastTurnMs.toString(36), seen: [], written: 0, named: [], reads: {} }
+}
+
+/** Appends lines of a turn, the file rotated first when it has passed its size. */
+async function putRecord($: EngineInterface, turn: OpenTurn, nowMs: number, lines: readonly { kind: LineKind; fields: Record<string, unknown>; raw?: Seen['raw'] }[]): Promise<void> {
+  const made = lines.map((one): Seen => ({ line: { time: new Date(nowMs).toISOString(), turn: turn.id, kind: one.kind, ...one.fields }, ...(one.raw === undefined ? {} : { raw: one.raw }) }))
+  turn.seen.push(...made)
+  const path = orchPath(RECORD_FILE)
+  if (recordSize > RECORD_MAX_BYTES) await rotateRecord($, path, nowMs).catch((err: unknown) => traceError($, 'record.rotate', err))
+  const texts = made.map(one => JSON.stringify(one.line))
+  const problem = await appendLog($, path, texts, true)
+  if (problem !== undefined) return traceError($, 'record.append', problem)
+  turn.written += texts.length
+  recordSize += utf8Bytes(texts.join('\n')) + 1
+}
+
+async function rotateRecord($: EngineInterface, path: string, nowMs: number): Promise<void> {
+  // The file may have been moved or cleared meanwhile.
+  recordSize = (await $.fs.stat(path).catch(() => undefined))?.size ?? 0
+  if (recordSize <= RECORD_MAX_BYTES) return
+  let count = 1
+  while (await $.fs.exists(orchPath(rotatedName(nowMs, count)))) count++
+  await (await hostOf($)).renameOver(portOf($), path, orchPath(rotatedName(nowMs, count)))
+  recordSize = 0
+}
+
+/** A prompt: the turn before it is closed when its end was missed, and a new one starts with the prompt's line. */
+function recordPrompt($: EngineInterface, kind: string, isMeta: boolean, text: string): Promise<void> {
+  return recordJob($, 'prompt', async nowMs => {
+    if (recordTurn !== undefined) await closeTurn($, recordTurn, nowMs)
+    recordTurn = newTurn(nowMs)
+    await putRecord($, recordTurn, nowMs, [{ kind: 'prompt', fields: promptFields(promptSource(kind, isMeta), text) }])
+  })
+}
+
+/** The notes and notices the prompt carried, and the units of the sessions the notes tell of. */
+function recordNotices($: EngineInterface, notes: readonly string[], notices: readonly string[]): Promise<void> {
+  return recordJob($, 'notice', async nowMs => {
+    const turn = openTurn(nowMs)
+    if (notes.length > 0) turn.named.push(...noteUnits(registryEntries(await readRegistryText($)) ?? [], notes))
+    await putRecord($, turn, nowMs, [{ kind: 'notice', fields: noticeFields(notes, notices) }])
+  })
+}
+
+/** What must be read before a call runs: the units of the sessions it names (a retire removes their entries), whether a launch is a skill test. */
+async function beforeCall($: EngineInterface, tool: string, input: Record<string, unknown>): Promise<{ units: string[]; isSkillTest: boolean }> {
+  const ids = namedSessions(tool, input)
+  const units = [...namedUnits(tool, input), ...(ids.length === 0 ? [] : sessionUnits(registryEntries(await readRegistryText($)) ?? [], ids))]
+  if (tool !== 'launch_worker' || input.section !== undefined || input.resume_sid !== undefined) return { units, isSkillTest: false }
+  const text = typeof input.prompt === 'string' ? input.prompt : typeof input.prompt_file === 'string' ? await $.fs.read(await settingPath($, input.prompt_file)).catch(() => '') : ''
+  return { units, isSkillTest: isSkillTest(text) }
+}
+
+/** The main agent's tool call: a call that only reads is counted, any other gets its line once it answered. */
+async function recordedCall($: EngineInterface, input: Record<string, unknown>, run: () => Promise<ToolCallResult>): Promise<ToolCallResult> {
+  const tool = recordTool(String(input.tool))
+  const about = await beforeCall($, tool, input).catch((err: unknown) => {
+    traceError($, 'record.before', err)
+    return { units: namedUnits(tool, input), isSkillTest: false }
+  })
+  const note = (done: CallOutcome, isReadOnly: boolean) =>
+    recordJob($, 'tool', async nowMs => {
+      const turn = openTurn(nowMs)
+      turn.named.push(...about.units)
+      if (isCounted(tool, input, isReadOnly)) {
+        turn.reads[tool] = (turn.reads[tool] ?? 0) + 1
+        return
+      }
+      const { fields, raw } = toolFields(tool, input, done)
+      await putRecord($, turn, nowMs, [{ kind: 'tool', fields, raw: { ...raw, ...(about.isSkillTest ? { isSkillTest: true } : {}) } }])
+    })
+  try {
+    const result = await run()
+    await note(callOutcome(result), result.isReadOnly === true)
+    return result
+  } catch (err) {
+    await note({ outcome: 'error', text: errorText(err) }, false)
+    throw err
+  }
+}
+
+/** The turn's end: the reply, then the checks' hits and the closing line. */
+function recordEnd($: EngineInterface, answer: string): Promise<void> {
+  return recordJob($, 'end', async nowMs => {
+    if (answer.trim() !== '') await putRecord($, openTurn(nowMs), nowMs, [{ kind: 'reply', fields: replyFields(answer), raw: { text: answer } }])
+    if (recordTurn !== undefined) await closeTurn($, recordTurn, nowMs)
+  })
+}
+
+async function closeTurn($: EngineInterface, turn: OpenTurn, nowMs: number): Promise<void> {
+  recordTurn = undefined
+  const places = await checkPlaces($).catch((err: unknown) => {
+    traceError($, 'record.places', err)
+    return undefined
+  })
+  const hits = places === undefined ? [] : turnChecks(turn.seen, places)
+  if (hits.length > 0) await putRecord($, turn, nowMs, hits.map(hit => ({ kind: 'check', fields: checkFields(hit) })))
+  const fields = turnFields(turn, recordUnits)
+  recordUnits = fields.units
+  await putRecord($, turn, nowMs, [{ kind: 'turn', fields }])
+}
+
+async function checkPlaces($: EngineInterface): Promise<CheckPlaces> {
+  const machine = await hostOf($)
+  const isWindows = machine.platform === 'windows'
+  const home = machine.nativePath(await homeDir($))
+  const { dirs } = await tempPlaces($, isWindows)
+  return {
+    orch: config.orchestratorDir,
+    registry: await registryPath($),
+    configDir: machine.nativePath(machine.defaultConfigDir(home, await ownConfigDir($))),
+    temps: isWindows ? [`${home}/AppData/Local/Temp`] : [...dirs, '/var/tmp'],
+    home,
+    isWindows,
+  }
+}
+
+/** A record file whole: over the engine's 4 MiB a read, in ranges that end on a line's end. */
+async function readRecordFile($: EngineInterface, path: string): Promise<string> {
+  const size = (await $.fs.stat(path).catch(() => undefined))?.size ?? 0
+  const step = 4 * 1024 * 1024
+  if (size <= step) return $.fs.read(path).catch(() => '')
+  let text = ''
+  for (let offset = 0; offset < size; ) {
+    const part = await $.fs.read(path, { offset, length: step })
+    const whole = offset + step >= size ? part : part.slice(0, part.lastIndexOf('\n') + 1)
+    if (whole === '') break
+    text += whole
+    offset += offset + step >= size ? step : utf8Bytes(whole)
+  }
+  return text
+}
+
+/** unit_record: the rotated files and the record, after the writes under way. */
+async function unitRecord($: EngineInterface, input: Record<string, unknown>): Promise<{ result: string } | { deny: string }> {
+  if (!isRecordOn()) return { deny: `${PLUGIN}: the orchestrator's record is not on in this session` }
+  const sinceMs = input.since === undefined ? undefined : Date.parse(String(input.since))
+  if (sinceMs !== undefined && Number.isNaN(sinceMs)) return { deny: `${PLUGIN}: since is no ISO 8601 date` }
+  await recordJob($, 'read', async () => undefined)
+  const names = rotatedFiles((await $.fs.list(orchPath('').replace(/\/+$/, '')).catch(() => [])).map(one => one.name))
+  // A rotated file's date is that of its last line.
+  const wanted = names.filter(name => sinceMs === undefined || Date.parse(`${name.slice(12, 22)}T23:59:59.999Z`) >= sinceMs)
+  const lines: RecordLine[] = []
+  for (const name of [...wanted, RECORD_FILE]) for (const line of parseRecord(await readRecordFile($, orchPath(name)))) lines.push(line)
+  const chars = typeof input.max_chars === 'number' && Number.isFinite(input.max_chars) ? Math.min(UNIT_RECORD_CHARS.max, Math.max(UNIT_RECORD_CHARS.min, Math.floor(input.max_chars))) : UNIT_RECORD_CHARS.default
+  const live = recordTurn === undefined ? undefined : { id: recordTurn.id, ...turnFields(recordTurn, recordUnits) }
+  return {
+    result: unitRecordText(lines, {
+      ...(typeof input.unit === 'string' ? { unit: input.unit } : {}),
+      ...(sinceMs === undefined ? {} : { sinceMs }),
+      maxChars: chars,
+      ...(live === undefined ? {} : { live: { id: live.id, units: live.units, isInherited: live.inherited } }),
+    }),
+  }
+}
+
 /** The orchestrator has acknowledged finished workers' results: they show as finished; with keep they also stay for a resume. */
 async function acknowledge($: EngineInterface, ids: readonly string[], keep: boolean) {
   const reg = await registryAndFacts($)
@@ -3686,6 +3943,7 @@ async function startSession($: EngineInterface, sessionCwd: string): Promise<voi
     if (earlier !== config.orchestratorDir) await update($, boardDir, () => config.orchestratorDir)
     await activate($)
     isGuarded = true
+    if (config.unitRecord) await armRecord($).catch((err: unknown) => traceError($, 'record.start', err))
     if (config.instructionGate) await armGate($).catch((err: unknown) => traceError($, 'gate.start', err))
   }
 }
@@ -3812,6 +4070,12 @@ export const register: Register = (on, options) => {
   isGateArmed = false
   gateBusy = []
   gateFailedAt = undefined
+  recordChain = Promise.resolve()
+  isRecordLoaded = false
+  isRecordArmed = false
+  recordSize = 0
+  recordTurn = undefined
+  recordUnits = []
   noticeState = undefined
   noticeKey = undefined
   noticeSaved = ''
@@ -3872,6 +4136,7 @@ export const register: Register = (on, options) => {
     licenceDirs: String(options.licenceDirs ?? ''),
     instructionGate: options.instructionGate === true,
     instructionGateModel: String(options.instructionGateModel ?? '').trim() || GATE_MODEL_DEFAULT,
+    unitRecord: options.unitRecord === true,
     desktopPaneScroll: desktopPaneScroll(options.desktopPaneScroll),
     desktopStyle: desktopStyle(options.desktopStyle),
     desktopIcons: desktopIcons(options.desktopIcons),
@@ -3942,6 +4207,7 @@ export const register: Register = (on, options) => {
       void flushTrace($)
       return next(e)
     }
+    if (isRecordOn()) void recordPrompt($, e.origin.kind, e.isMeta === true, e.text)
     const extra: string[] = []
     // A task notification's status (a background task killed) goes to the harvest this prompt starts; when its task id
     // names a launch of this load, to that launch's worker only, and to the refresh running now too, which may harvest
@@ -3980,6 +4246,7 @@ export const register: Register = (on, options) => {
     if (finished.length > 0) trace($, 'notice', { kind: 'finished-open', count: finished.length })
     notices = promptNotices(finished.map(noticeLine), notices)
     if (notices.length > 0) extra.push(notices.join('\n'))
+    if (isRecordOn() && notes.length + notices.length > 0) void recordNotices($, notes, notices)
     // After a compaction the digest is made of the last poll's rows and points.
     if (isAfterCompact) {
       isAfterCompact = false
@@ -4007,6 +4274,21 @@ export const register: Register = (on, options) => {
     if (findings.length === 0) return done
     return { ...done, block: `Report check failed: ${findings.join('; ')}. Resend the corrected report; say nothing about this check.` }
   })
+
+  // The orchestrator's record (record.ts). This hook stands before every other tool.call hook of the mod, so it sees what
+  // the call came to, a refusal of theirs included. A subagent's calls and those a mod makes are not the main agent's.
+  // It carries no .catch: with one, a throw of a hook beneath would be asked of it and never of that hook's own handler,
+  // which gives the tool's refusal. recordedCall fails on nothing of its own.
+  on('tool.call', async ($, e, next) => {
+    if (!isRecordOn() || e.agentId !== undefined || next.origin.plugin !== 'engine') return next(e)
+    return recordedCall($, plain(e), () => next(e))
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (isRecordOn() && e.agentId === undefined) await recordEnd($, e.answer)
+    return done
+  }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: POINT_TOOL }, ($, e) =>
     tracedTool($, 'open_point', e, ['action', 'id'], () =>
@@ -4159,6 +4441,11 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: DIGEST_TOOL }, ($, e) => tracedTool($, 'turn_digest', e, [], () => turnDigest($), true)).catch(($, e, next) => {
     traceError($, 'turn_digest', next.error?.message ?? next.error?.kind)
     return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('turn_digest', next.error)}` }
+  })
+
+  on('tool.call', { tool: RECORD_TOOL }, ($, e) => tracedTool($, 'unit_record', e, ['since', 'max_chars'], () => unitRecord($, plain(e)), true)).catch(($, e, next) => {
+    traceError($, 'unit_record', next.error?.message ?? next.error?.kind)
+    return next.called ? next(e) : { deny: `${PLUGIN}: ${failureText('unit_record', next.error)}` }
   })
 
   // The licence tools: they read directory listings and file presence (and the usage probe's two figures); their
