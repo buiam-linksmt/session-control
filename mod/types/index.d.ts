@@ -33,6 +33,8 @@ export type SessionEntry = {
   started_at?: number
   /** When the mod harvested the run's completion (epoch seconds); a resume drops it. */
   ended_at?: number
+  /** The session's total cost before the current run, from the outcome of the run before it; absent or null for a first run and when that outcome had no cost. */
+  cost_before_usd?: number | null
   /** The prompt file the mod wrote for the run (an inline prompt, or one it extended), in the runs directory; absent when the launch used the orchestrator's file as it was. */
   prompt_file?: string
   /** The agreed-decisions.md section the launch appended to the prompt. */

@@ -66,6 +66,8 @@ export type World = {
    * `docker` (docker ps exits 1: the daemon cannot be reached).
    */
   breaks: Set<'tree' | 'stop' | 'helper' | 'docker'>
+  /** Asked before each helper operation; a promise holds that operation until it settles (a slow write). */
+  holdHelper?: (op: string, request: Record<string, unknown>) => Promise<void> | undefined
   /** Every path $.fs.stat was asked about, in order (with `resolve` marked `+resolve`). */
   statted: string[]
   /** Every folder $.fs.list was asked for, in order. */
@@ -299,13 +301,16 @@ export function mockWorld(on: On, opts: { isHelper?: boolean; env?: Record<strin
       if (op === 'processTree' && world.breaks.has('tree')) return { value: ok(JSON.stringify({ ok: false, code: 'IO' }), 1) }
       if (op === 'stopProcesses' && world.breaks.has('stop')) return { value: ok(JSON.stringify({ ok: false, code: 'IO' }), 1) }
       const steps = op === 'batch' ? (request.ops as Record<string, unknown>[]) : [{ op, ...request }]
-      for (const step of steps) {
-        if (['writeAtomic', 'append', 'rotate'].includes(String(step.op))) record(String(step.path), `helper:${String(step.op)}`)
-        if (step.op === 'renameOver') record(String(step.to), 'helper:renameOver')
-        if (step.op === 'removeFile') record(String(step.path), 'helper:removeFile')
+      const run = () => {
+        for (const step of steps) {
+          if (['writeAtomic', 'append', 'rotate'].includes(String(step.op))) record(String(step.path), `helper:${String(step.op)}`)
+          if (step.op === 'renameOver') record(String(step.to), 'helper:renameOver')
+          if (step.op === 'removeFile') record(String(step.path), 'helper:removeFile')
+        }
+        const answer = helperAnswer(files, op, request, probeLines(world, (request.args as string[] | undefined) ?? []), real, new Map(), links, world.table)
+        return { value: ok(JSON.stringify(answer), answer.ok === true ? 0 : 1) }
       }
-      const answer = helperAnswer(files, op, request, probeLines(world, (request.args as string[] | undefined) ?? []), real, new Map(), links, world.table)
-      return { value: ok(JSON.stringify(answer), answer.ok === true ? 0 : 1) }
+      return world.holdHelper?.(op, request)?.then(run) ?? run()
     }
     // The bound of a task notification's prompt on its harvest (sleep 3): it ends when the test's clock gets there, as a
     // real pause takes its time.

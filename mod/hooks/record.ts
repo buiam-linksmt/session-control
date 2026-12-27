@@ -1,7 +1,8 @@
 // The orchestrator's record (unit-record.jsonl in the orchestrator directory), pure part: what one line holds of a
 // prompt, a notice, a tool call, a reply, a check's hit and a turn's end; which units of work (sections of
 // agreed-decisions.md) a call names; and the text unit_record answers. No `$`, no I/O: register.tsx hears the events and
-// appends the lines. Every text goes through `clean` (inspect.ts), whole, before it is cut.
+// appends the lines. Every text goes through `clean` (inspect.ts), whole, before it is cut. A command is held as the
+// engine hands it on: the engine takes a leading `cd <dir> && ` off a Bash call whose <dir> is the session's current one.
 
 import type { SessionEntry } from '../types'
 import { clean, isoSecond, matchSession, shownName } from './inspect'
@@ -13,8 +14,19 @@ export const RECORD_MAX_BYTES = 5_000_000
 /** How much of the file's end a load reads for the last turn. */
 export const RECORD_TAIL_BYTES = 512 * 1024
 
-const PROMPT_CHARS = 4000
-const REPLY_CHARS = 6000
+const PROMPT_CHARS = 8000
+const REPLY_CHARS = 20_000
+/** The text a call writes into the decisions, the queue or the open points, and what one task's fields hold in all. */
+const WRITTEN_CHARS = 2000
+const TASK_FIELD_CHARS = 1500
+const TASK_CHARS = 8000
+/** What an edit adds to an instruction file. */
+const ADDED_CHARS = 3000
+const RESULT_CHARS = 500
+const AUDIT_CHARS = 800
+const TARGET_CHARS = 120
+/** The most targets of read-only calls a closing line names. */
+const TARGETS_MAX = 40
 const NOTICE_CHARS = 200
 const FIELD_CHARS = 300
 /** A text longer than this is cut before the redaction, far past every limit above. */
@@ -82,7 +94,7 @@ export const recordTool = (tool: string) => (tool.startsWith(OWN) ? tool.slice(O
 
 const READ_ONLY = new Set([
   'Read', 'Grep', 'Glob', 'LS', 'LSP', 'NotebookRead', 'ToolSearch', 'WebFetch', 'WebSearch', 'BashOutput', 'TaskOutput', 'TaskGet', 'TaskList', 'ListAgents', 'ListPeers', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
-  'list_sessions', 'read_result', 'worker_tail', 'session_writes', 'panel_snapshot', 'audit_state', 'turn_digest', 'list_licences', 'probe_licence_usage', 'unit_record',
+  'list_sessions', 'read_result', 'worker_tail', 'session_writes', 'panel_snapshot', 'turn_digest', 'list_licences', 'probe_licence_usage', 'unit_record',
 ])
 
 /** Whether a call only reads, so the turn's end counts it: the tools named above, the list actions, and another server's tool that declares itself read-only. */
@@ -90,6 +102,13 @@ export function isCounted(tool: string, input: Record<string, unknown>, isReadOn
   if (READ_ONLY.has(tool)) return true
   if (tool === 'queue_task' || tool === 'open_point') return input.action === 'list'
   return isReadOnly && tool.startsWith('mcp__')
+}
+
+/** On what a call that only reads acted, for the closing line: a file, a pattern, a session; undefined when it names none. */
+export function readTarget(tool: string, input: Record<string, unknown>): string | undefined {
+  const path = str(input.file_path) || str(input.path)
+  const what = tool === 'Read' ? path : tool === 'Grep' || tool === 'Glob' ? [str(input.pattern), path].filter(one => one !== '').join(' in ') : namedSessions(tool, input).join(' ')
+  return what === '' ? undefined : recordText(`${tool} ${what}`, TARGET_CHARS)
 }
 
 const str = (value: unknown) => (typeof value === 'string' ? value : '')
@@ -102,10 +121,11 @@ const KEPT: Record<string, readonly string[]> = {
   close_worker: ['session_ids', 'keep'],
   retire_workers: ['session_ids'],
   stop_worker: ['session_id'],
-  record_decision: ['section', 'id'],
+  record_decision: ['section', 'id', 'text'],
+  review_prompt: ['unit', 'since'],
   archive_decisions: ['sections'],
-  queue_task: ['action', 'id'],
-  open_point: ['action', 'id'],
+  queue_task: ['action', 'id', 'title', 'status', 'project'],
+  open_point: ['action', 'id', 'title', 'detail', 'recommendation', 'resolution'],
   gate_override: ['ids', 'reason'],
   Bash: ['command'],
   PowerShell: ['command'],
@@ -116,12 +136,37 @@ const KEPT: Record<string, readonly string[]> = {
 /** What a tool not named above keeps: the short fields that say on what it acted, never a text it carries. */
 const KEPT_ELSE = ['action', 'id', 'ref', 'name', 'skill', 'task_id', 'url', 'path', 'file_path', 'to', 'recipient', 'channel', 'title', 'description', 'command'] as const
 
+/** The kept texts longer than FIELD_CHARS: what these calls write is what a reviewer reads. */
+const LONG: ReadonlySet<string> = new Set(['record_decision.text', 'queue_task.title', 'open_point.title', 'open_point.detail', 'open_point.recommendation', 'open_point.resolution'])
+
+/** A named value, redacted with its name before it, since a secret can show by its name alone. */
+function namedText(name: string, value: unknown, max: number): string {
+  const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? '')
+  const both = recordText(`${name}=${text}`, RAW_CHARS)
+  return recordText(both.startsWith(`${name}=`) ? both.slice(name.length + 1) : recordText(text, RAW_CHARS), max)
+}
+
+/** A task's fields as given, each cut, and all of them to `room` characters: the ones past it are counted, not held. */
+function taskFields(fields: object, room: number): Record<string, unknown> {
+  const out: Record<string, string> = {}
+  const entries = Object.entries(fields)
+  let left = room
+  for (const [at, [name, value]] of entries.entries()) {
+    const key = recordText(name, TARGET_CHARS)
+    const text = namedText(key, value, TASK_FIELD_CHARS)
+    left -= JSON.stringify({ [key]: text }).length
+    if (left < 0) return { fields: out, fields_left_out: entries.length - at }
+    out[key] = text
+  }
+  return { fields: out }
+}
+
 /** The compact input of a call: only what says what was done, each text redacted and cut. */
 export function compactInput(tool: string, input: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const name of KEPT[tool] ?? (isEdit(tool) ? [] : KEPT_ELSE)) {
     const value = input[name]
-    if (typeof value === 'string') out[name] = name === 'session_name' ? shownName(value) : recordText(value)
+    if (typeof value === 'string') out[name] = name === 'session_name' ? shownName(value) : recordText(value, LONG.has(`${tool}.${name}`) ? WRITTEN_CHARS : FIELD_CHARS)
     else if (typeof value === 'number' || typeof value === 'boolean') out[name] = value
     else if (Array.isArray(value)) out[name] = value.slice(0, 50).map(one => recordText(one))
   }
@@ -130,6 +175,10 @@ export function compactInput(tool: string, input: Record<string, unknown>): Reco
     if (input.prompt_file !== undefined) out.prompt_file = true
   }
   if ((tool === 'close_worker' || tool === 'retire_workers') && typeof input.reviewed === 'object' && input.reviewed !== null) out.reviewed = Object.keys(input.reviewed).slice(0, 50).map(one => recordText(one))
+  // Room for what closes the line's input: the braces and the count of the fields left out.
+  if (tool === 'queue_task' && typeof input.fields === 'object' && input.fields !== null) Object.assign(out, taskFields(input.fields, TASK_CHARS - JSON.stringify(out).length - 40))
+  if (input.run_in_background === true) out.run_in_background = true
+  if ((tool === 'Agent' || tool === 'Task') && typeof input.prompt === 'string') out.prompt_chars = input.prompt.length
   if (tool === 'AskUserQuestion') out.headers = list(input.questions).map(one => recordText((one as Record<string, unknown> | null)?.header))
   if (isEdit(tool)) {
     const edits = tool === 'MultiEdit' ? list(input.edits).map(one => (one ?? {}) as Record<string, unknown>) : [input]
@@ -144,21 +193,30 @@ export function compactInput(tool: string, input: Record<string, unknown>): Reco
 const isEdit = (tool: string) => /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool)
 const editPath = (input: Record<string, unknown>) => str(input.file_path) || str(input.notebook_path)
 
-/** What a call came to: `text` the refusal's or the error's. */
-export type CallOutcome = { outcome: 'ok' } | { outcome: 'denied' | 'error'; text: string }
+/** What a call came to: `text` the refusal's or the error's, or the answer. */
+export type CallOutcome = { outcome: 'ok' | 'denied' | 'error'; text: string }
 
 export function callOutcome(result: { deny?: unknown; isError?: unknown; text?: unknown; result?: unknown }): CallOutcome {
   if (result.deny !== undefined) return { outcome: 'denied', text: String(result.deny) }
   if (result.isError === true) return { outcome: 'error', text: str(result.text) || str(result.result) }
-  return { outcome: 'ok' }
+  return { outcome: 'ok', text: str(result.result) || str(result.text) }
 }
 
-/** A call's line fields and, in memory, what the checks need of it whole. */
-export function toolFields(tool: string, input: Record<string, unknown>, done: CallOutcome): { fields: Record<string, unknown>; raw: NonNullable<Seen['raw']> } {
+/**
+ * A call's line fields and, in memory, what the checks need of it whole. `isOwn`: a tool of the mod, whose answer's start
+ * the line holds; `added` is the text an edit of an instruction file adds, empty when it adds none.
+ */
+export function toolFields(tool: string, input: Record<string, unknown>, done: CallOutcome, more: { isOwn?: boolean; added?: string } = {}): { fields: Record<string, unknown>; raw: NonNullable<Seen['raw']> } {
   const command = tool === 'Bash' || tool === 'PowerShell' ? str(input.command) : undefined
   const path = isEdit(tool) ? editPath(input) : undefined
   return {
-    fields: { tool, input: compactInput(tool, input), outcome: done.outcome, ...(done.outcome === 'ok' ? {} : { detail: recordText(done.text) }) },
+    fields: {
+      tool,
+      input: compactInput(tool, input),
+      ...(more.added === undefined ? {} : { added: recordText(more.added, ADDED_CHARS) }),
+      outcome: done.outcome,
+      ...(done.outcome !== 'ok' ? { detail: recordText(done.text) } : more.isOwn === true ? { result: recordText(done.text, tool === 'audit_state' ? AUDIT_CHARS : RESULT_CHARS) } : {}),
+    },
     raw: { ...(command === undefined ? {} : { command }), ...(path === undefined ? {} : { path }) },
   }
 }
@@ -212,9 +270,17 @@ export function noteUnits(entries: readonly SessionEntry[], notes: readonly stri
 }
 
 /** The closing line's fields; `lines` counts every line of the turn, this one too. */
-export function turnFields(turn: { named: readonly string[]; reads: Readonly<Record<string, number>>; written: number }, before: readonly string[]) {
+export function turnFields(turn: { named: readonly string[]; reads: Readonly<Record<string, number>>; targets: readonly string[]; written: number }, before: readonly string[]) {
   const units = [...new Set(turn.named)]
-  return { units: units.length > 0 ? units : [...before], inherited: units.length === 0, reads: { ...turn.reads }, lines: turn.written + 1 }
+  const more = turn.targets.length - TARGETS_MAX
+  return {
+    units: units.length > 0 ? units : [...before],
+    inherited: units.length === 0,
+    reads: { ...turn.reads },
+    ...(turn.targets.length === 0 ? {} : { targets: turn.targets.slice(0, TARGETS_MAX) }),
+    ...(more > 0 ? { targets_left_out: more } : {}),
+    lines: turn.written + 1,
+  }
 }
 
 // ---------------------------------------------------------------- the file
@@ -281,47 +347,95 @@ function shownLine(line: RecordLine): string {
     const reads = Object.entries((line.reads ?? {}) as Record<string, unknown>).map(([tool, count]) => `${tool} ${String(count)}`)
     return `${head} closed: ${String(line.lines)} lines${reads.length === 0 ? '' : `; read-only calls: ${reads.join(', ')}`}`
   }
-  const input = Object.entries((line.input ?? {}) as Record<string, unknown>).map(([name, value]) => `${name}=${flat(Array.isArray(value) ? value.join(', ') : value)}`)
-  return `${head} ${[String(line.tool), ...input].join(' ')} -> ${String(line.outcome)}${line.detail === undefined ? '' : `: ${flat(line.detail)}`}`
+  const shown = (value: unknown) => flat(Array.isArray(value) ? value.join(', ') : typeof value === 'object' && value !== null ? JSON.stringify(value) : value)
+  const input = Object.entries((line.input ?? {}) as Record<string, unknown>).map(([name, value]) => `${name}=${shown(value)}`)
+  const added = line.added === undefined ? [] : [`added=${flat(line.added)}`]
+  const told = line.detail ?? line.result
+  return `${head} ${[String(line.tool), ...input, ...added].join(' ')} -> ${String(line.outcome)}${told === undefined ? '' : `: ${flat(told)}`}`
 }
 
 /** The running turn as the module holds it: its units so far, which no closing line tells yet. */
 export type LiveTurn = { id: string; units: string[]; isInherited: boolean }
 
-/** unit_record's answer: the turns asked for, oldest first, each under a line of its own; cut from the start past `maxChars`. */
-export function unitRecordText(lines: readonly RecordLine[], asked: { unit?: string; sinceMs?: number; maxChars: number; live?: LiveTurn }): string {
-  const turns = new Map<string, RecordLine[]>()
+type Turn = { id: string; lines: RecordLine[]; units: string[]; isInherited: boolean; isClosed: boolean }
+
+/** The lines grouped in turns, oldest first, each with its units: those of its closing line, else what its calls name so far. */
+function turnsOf(lines: readonly RecordLine[], live: LiveTurn | undefined): Turn[] {
+  const byId = new Map<string, RecordLine[]>()
   for (const line of lines) {
-    const own = turns.get(line.turn)
-    if (own === undefined) turns.set(line.turn, [line])
+    const own = byId.get(line.turn)
+    if (own === undefined) byId.set(line.turn, [line])
     else own.push(line)
   }
-  const wanted = asked.unit === undefined ? undefined : unitName(asked.unit)
-  const seen = new Set<string>()
-  const out: string[] = []
   let before: string[] = []
-  let count = 0
-  for (const [id, own] of turns) {
+  return [...byId].map(([id, own]) => {
     const closing = own.findLast(one => one.kind === 'turn')
     const named = [...new Set(own.flatMap(unitsOfLine))]
-    const live = asked.live?.id === id ? asked.live : undefined
-    const units = closing !== undefined ? closedUnits(closing) : (live?.units ?? (named.length > 0 ? named : before))
-    const isInherited = closing !== undefined ? closing.inherited === true : (live?.isInherited ?? named.length === 0)
+    const running = live?.id === id ? live : undefined
+    const units = closing !== undefined ? closedUnits(closing) : (running?.units ?? (named.length > 0 ? named : before))
     before = units
-    for (const unit of units) seen.add(unit)
-    if (wanted !== undefined && !units.includes(wanted)) continue
-    if (asked.sinceMs !== undefined && !own.some(one => Date.parse(one.time) >= (asked.sinceMs as number))) continue
-    count++
-    out.push(`--- turn ${id} ${own[0]?.time.slice(0, 19) ?? ''}Z units: ${units.length === 0 ? 'none' : units.join('; ')}${isInherited && units.length > 0 ? ' (inherited)' : ''}${closing === undefined ? ' (not closed)' : ''}`, ...own.map(shownLine))
-  }
+    return { id, lines: own, units, isInherited: closing !== undefined ? closing.inherited === true : (running?.isInherited ?? named.length === 0), isClosed: closing !== undefined }
+  })
+}
+
+const isSince = (turn: Turn, sinceMs: number | undefined) => sinceMs === undefined || turn.lines.some(one => Date.parse(one.time) >= sinceMs)
+
+/** The turns asked for; or, for a unit or a date without any, a text that says so and names the units there are. */
+function wantedTurns(lines: readonly RecordLine[], asked: { unit?: string; sinceMs?: number; live?: LiveTurn }): { turns: Turn[]; scope: string } | { none: string } {
+  const all = turnsOf(lines, asked.live)
+  const wanted = asked.unit === undefined ? undefined : unitName(asked.unit)
+  const turns = all.filter(one => (wanted === undefined || one.units.includes(wanted)) && isSince(one, asked.sinceMs))
   const scope = `${wanted === undefined ? '' : ` of unit "${wanted}"`}${asked.sinceMs === undefined ? '' : ` since ${isoSecond(asked.sinceMs)}`}`
-  if (count === 0) return `No recorded turn${scope}.${wanted === undefined || seen.size === 0 ? '' : ` Units in the record: ${[...seen].slice(-30).join('; ')}`}`
-  const body = out.join('\n')
-  const head = `${count} recorded ${count === 1 ? 'turn' : 'turns'}${scope}, oldest first, times UTC.`
+  if (turns.length > 0) return { turns, scope }
+  const seen = [...new Set(all.flatMap(one => one.units))]
+  return { none: `No recorded turn${scope}.${wanted === undefined || seen.length === 0 ? '' : ` Units in the record: ${seen.slice(-30).join('; ')}`}` }
+}
+
+/** unit_record's answer: the turns asked for, oldest first, each under a line of its own; cut from the start past `maxChars`. */
+export function unitRecordText(lines: readonly RecordLine[], asked: { unit?: string; sinceMs?: number; maxChars: number; live?: LiveTurn }): string {
+  const found = wantedTurns(lines, asked)
+  if ('none' in found) return found.none
+  const { turns, scope } = found
+  const body = turns
+    .flatMap(({ id, lines: own, units, isInherited, isClosed }) => [
+      `--- turn ${id} ${own[0]?.time.slice(0, 19) ?? ''}Z units: ${units.length === 0 ? 'none' : units.join('; ')}${isInherited && units.length > 0 ? ' (inherited)' : ''}${isClosed ? '' : ' (not closed)'}`,
+      ...own.map(shownLine),
+    ])
+    .join('\n')
+  const head = `${turns.length} recorded ${turns.length === 1 ? 'turn' : 'turns'}${scope}, oldest first, times UTC.`
   if (head.length + 1 + body.length <= asked.maxChars) return `${head}\n${body}`
   // Room for the two lines that head a cut answer; the cut falls on a line's start.
   const from = Math.max(0, body.length - Math.max(0, asked.maxChars - head.length - 80))
   const start = body.indexOf('\n', from)
   const kept = start < 0 || start === body.length - 1 ? body.slice(from) : body.slice(start + 1)
   return `${head}\n[cut from the start: ${body.length - kept.length} of ${body.length} characters not shown]\n${kept}`
+}
+
+// ---------------------------------------------------------------- review_prompt
+
+export const REVIEW_TEMPLATE = 'review-prompt.md'
+
+export const REVIEW_PROMPT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['unit'],
+  properties: {
+    unit: { type: 'string', minLength: 1, description: 'The unit of work to review: its section heading of agreed-decisions.md, without "## ", exactly.' },
+    since: UNIT_RECORD_SCHEMA.properties.since,
+  },
+} as const
+
+/** The turns tagged with a unit as record lines, every line whole; or why there are none. */
+export function unitTurns(lines: readonly RecordLine[], asked: { unit: string; sinceMs?: number; live?: LiveTurn }): { text: string; turns: number; lines: number } | { none: string } {
+  const found = wantedTurns(lines, asked)
+  if ('none' in found) return found
+  const rows = found.turns.flatMap(one => one.lines).map(one => JSON.stringify(one))
+  return { text: `${rows.join('\n')}\n`, turns: found.turns.length, lines: rows.length }
+}
+
+/** A template with each `{name}` replaced by its value; the names without one instead when there are any. */
+export function fillTemplate(template: string, values: Readonly<Record<string, string>>): { text: string } | { unfilled: string[] } {
+  const place = /\{([a-z][a-z0-9_]*)\}/g
+  const unfilled = [...new Set([...template.matchAll(place)].map(one => one[1] ?? ''))].filter(name => (Object.hasOwn(values, name) ? values[name] : '') === '')
+  return unfilled.length > 0 ? { unfilled } : { text: template.replace(place, (_, name: string) => values[name] ?? '') }
 }

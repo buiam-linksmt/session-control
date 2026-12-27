@@ -6,7 +6,8 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { commandsOf } from '../hooks/guard'
-import { RECORD_MAX_BYTES, callOutcome, compactInput, isCounted, lastTurn, noteUnits, noticeFields, parseRecord, promptSource, recordText, rotatedFiles, rotatedName, toolFields, unitRecordText } from '../hooks/record'
+import { editedText } from '../hooks/gate'
+import { RECORD_MAX_BYTES, callOutcome, compactInput, fillTemplate, isCounted, lastTurn, noteUnits, noticeFields, parseRecord, promptFields, promptSource, readTarget, recordText, replyFields, rotatedFiles, rotatedName, toolFields, turnFields, unitRecordText } from '../hooks/record'
 import type { RecordLine, Seen } from '../hooks/record'
 import { directWork, helperByHand, isGitChange, launchNoSection, manyOwnCommands, offerEnding, statusBlock, turnChecks, twoQuestions } from '../hooks/record-checks'
 import type { CheckPlaces } from '../hooks/record-checks'
@@ -14,6 +15,7 @@ import { HOME, OPTIONS, ORCH, REGISTRY, mockWorld, seedLiveWorker } from './mock
 import type { World } from './mock-world'
 import { echoPrompt, seedOrch, startOrch, storeOf } from './notice-kit'
 
+declare const setTimeout: (done: (value?: unknown) => void, ms: number) => void
 const RECORDED = { ...OPTIONS, instructionGate: false }
 const RECORD = `${ORCH}/unit-record.jsonl`
 const SID = 'aaaaaaaa-0000-4000-8000-000000000001'
@@ -344,7 +346,7 @@ describe('unit_record', () => {
     const all = String((await own($, 'unit_record')).result)
     expect(all.indexOf('first thing')).toBeLessThan(all.indexOf('second thing'))
     expect(all).toContain('2 recorded turns')
-    expect(all).toContain('tool record_decision section=Alpha unit id=alpha-2 -> ok')
+    expect(all).toContain('tool record_decision section=Alpha unit id=alpha-2 text=X. -> ok: ')
     expect(all).toContain('units: Beta unit (not closed)')
     const alpha = String((await own($, 'unit_record', { unit: 'Alpha unit' })).result)
     expect(alpha).toContain('first thing')
@@ -380,7 +382,7 @@ describe('record.ts', () => {
 
   test('compactInput: what each tool keeps', () => {
     expect(compactInput('close_worker', { session_ids: [SID], keep: true, reviewed: { [SID]: 'free text' } })).toEqual({ session_ids: [SID], keep: true, reviewed: [SID] })
-    expect(compactInput('queue_task', { action: 'add', id: 'q1', title: 'T', note: 'N' })).toEqual({ action: 'add', id: 'q1' })
+    expect(compactInput('queue_task', { action: 'add', id: 'q1', title: 'T', note: 'N' })).toEqual({ action: 'add', id: 'q1', title: 'T' })
     expect(compactInput('gate_override', { ids: ['g-1'], reason: 'Another case.' })).toEqual({ ids: ['g-1'], reason: 'Another case.' })
     expect(compactInput('AskUserQuestion', { questions: [{ header: 'Scope', question: 'Q?' }] })).toEqual({ headers: ['Scope'] })
     expect(compactInput('SendMessage', { to: 'peer', message: 'body' })).toEqual({ to: 'peer' })
@@ -395,7 +397,7 @@ describe('record.ts', () => {
     expect(isCounted('queue_task', { action: 'list' }, false)).toBe(true)
     expect(isCounted('queue_task', { action: 'add' }, false)).toBe(false)
     expect(isCounted('Bash', { command: 'ls' }, true)).toBe(false)
-    expect(callOutcome({ result: 'x' })).toEqual({ outcome: 'ok' })
+    expect(callOutcome({ result: 'x' })).toEqual({ outcome: 'ok', text: 'x' })
     expect(callOutcome({ deny: 'no' })).toEqual({ outcome: 'denied', text: 'no' })
     expect(noticeFields(['T: clean'], [`session-control notice: stall: ${'z'.repeat(300)}`]).notices.map(one => [one.kind, one.text.length])).toEqual([['completion', 8], ['stall', 200]])
     // The redaction reads the whole text, so a token over the cut leaves no half of itself.
@@ -411,7 +413,7 @@ const PLACES: CheckPlaces = { orch: ORCH, registry: REGISTRY, configDir: `${HOME
 const line = (kind: RecordLine['kind'], fields: object): RecordLine => ({ time: '2026-09-20T10:00:00.000Z', turn: 't', kind, ...fields })
 const reply = (text: string): Seen[] => [{ line: line('reply', { text: 'cut' }), raw: { text } }]
 const tool = (name: string, input: Record<string, unknown>, outcome: 'ok' | 'denied' | 'error' = 'ok'): Seen => {
-  const made = toolFields(name, input, outcome === 'ok' ? { outcome } : { outcome, text: 'why' })
+  const made = toolFields(name, input, { outcome, text: 'why' })
   return { line: line('tool', made.fields), raw: made.raw }
 }
 const bash = (command: string, outcome: 'ok' | 'denied' | 'error' = 'ok') => [tool('Bash', { command }, outcome)]
@@ -519,7 +521,205 @@ describe('guard.ts: commandsOf', () => {
   test('names, arguments and the cd in force', () => {
     expect(run('cd /a && ls -l; (cd b; pwd); pwd')).toEqual(['cd /a', 'ls -l @/a', 'cd b @/a', 'pwd @/a @b', 'pwd @/a'])
     expect(run('timeout -k 5 60 nice -n 10 git status')).toEqual(['git status'])
+    expect(run("flock -n /l git -C /w commit; watch -n 5 'cd /a; git pull'")).toEqual(['git -C /w commit', 'sh -c cd /a; git pull', 'cd /a', 'git pull @/a'])
     expect(run('echo "$(git log)"')).toEqual(['git log', 'echo $(git log)'])
     expect(run('Set-Location C:\\x; git add .', 'powershell')).toEqual(['set-location C:\\x', 'git add . @C:\\x'])
+  })
+})
+
+// ---------------------------------------------------------------- the record's second round
+
+describe('the record with the instruction gate on', () => {
+  test('a corpus edit, a command, the end and a second prompt: whole lines and two turn ids, a slow write of the prompt included', { options: { ...RECORDED, instructionGate: true } }, async ($, on) => {
+    // Each prompt's line is written only once the call after it is under way, so a turn the backstop lost would show.
+    let release = () => undefined as void
+    const during = async (work: Promise<unknown>) => {
+      await Promise.race([work, new Promise(done => setTimeout(done, 100))])
+      release()
+      await work
+    }
+    const world = setup(on)
+    world.holdHelper = (op, request) => (op === 'append' && String(request.text).includes('"kind":"prompt"') ? new Promise(done => (release = done)) : undefined)
+    const asked: unknown[] = []
+    on('model.complete', (($: unknown, e: unknown) => {
+      asked.push(e)
+      return { value: { isAnswered: true, text: '{"findings": []}', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }
+    }) as never)
+    const rules = `${ORCH}/CLAUDE.md`
+    world.files.set(rules, '# Role: Session Orchestrator\n\n- Report every failure.\n')
+    world.onPassed = (tool, input) => {
+      const text = tool === 'Edit' ? editedText(tool, input, world.files.get(String(input.file_path))) : undefined
+      if (text !== undefined) world.files.set(String(input.file_path), text)
+    }
+    await startOrch($)
+    await say($, 'first')
+    await during(call($, 'Edit', { file_path: rules, old_string: '- Report every failure.', new_string: '- Name the branch in every report.\n- Report every failure.' }))
+    // The backstop runs at this prompt with a change to look at, the one an editor made.
+    world.files.set(rules, `${world.files.get(rules) ?? ''}- Close every point the user decides.\n`)
+    await call($, 'Bash', { command: 'ls' })
+    await end($, 'Done.')
+    await say($, 'second')
+    await during(call($, 'Bash', { command: 'pwd' }))
+    await end($, 'Again.')
+    expect(asked.length).toBeGreaterThan(0)
+    const lines = linesOf(world)
+    expect(lines.map(one => one.kind)).toEqual(['prompt', 'tool', 'tool', 'reply', 'turn', 'prompt', 'tool', 'reply', 'turn'])
+    const ids = lines.map(one => one.turn)
+    expect(new Set(ids.slice(0, 5)).size).toBe(1)
+    expect(new Set(ids.slice(5)).size).toBe(1)
+    expect(ids[5]).not.toBe(ids[0])
+    expect(lines[1]).toMatchObject({ tool: 'Edit', added: 'Name the branch in every report.' })
+    expect([lines[4]?.lines, lines[8]?.lines]).toEqual([5, 4])
+  })
+})
+
+describe('longer texts and results', () => {
+  test('a prompt to 8,000 characters, a reply to 20,000', () => {
+    const long = 'word '.repeat(10_000)
+    expect(promptFields('user', long).text.length).toBe(8000)
+    expect(replyFields(long).text.length).toBe(20_000)
+  })
+
+  test('the text a decision, a task and an open point write, redacted', () => {
+    const long = 'word '.repeat(1000)
+    expect(String(compactInput('record_decision', { section: 'S', id: 's-1', text: long }).text).length).toBe(2000)
+    const point = compactInput('open_point', { action: 'add', id: 'p', title: 'T', detail: long, recommendation: 'R', resolution: 'X' })
+    expect(point).toMatchObject({ action: 'add', id: 'p', title: 'T', recommendation: 'R', resolution: 'X' })
+    expect(String(point.detail).length).toBe(2000)
+    expect(compactInput('queue_task', { action: 'update', id: 'q', title: 'T', status: 'queued', project: 'P', fields: { note: `see ${TOKEN}`, need: 40, waits_for: ['a', 'b'] } })).toEqual({
+      action: 'update', id: 'q', title: 'T', status: 'queued', project: 'P', fields: { note: 'see [redacted]', need: '40', waits_for: '["a","b"]' },
+    })
+    const many = compactInput('queue_task', { action: 'add', id: 'q', fields: Object.fromEntries(Array.from({ length: 9 }, (_, n) => [`f${n}`, long])) })
+    expect(String((many.fields as Record<string, string>).f0).length).toBe(1500)
+    expect(JSON.stringify(many).length).toBeLessThan(8001)
+    expect(many.fields_left_out).toBe(4)
+  })
+
+  test('the text an edit adds to an instruction file, with the gate off; another file keeps its sizes only', { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    world.files.set(`${HOME}/.claude/CLAUDE.md`, '# User\n\nOld rule here.\n')
+    await startOrch($)
+    await say($, 'go')
+    await call($, 'Edit', { file_path: '~/.claude/CLAUDE.md', old_string: 'Old rule here.', new_string: 'Old rule here. A new rule stands beside it.' })
+    await call($, 'Write', { file_path: `${ORCH}/model-complexity-matrix.md`, content: `Every row names ${'a model '.repeat(600)}` })
+    await call($, 'MultiEdit', { file_path: `${ORCH}/agreed-decisions.md`, edits: [{ old_string: 'alpha-1. One.', new_string: 'alpha-1. One more word.' }] })
+    await call($, 'Write', { file_path: `${ORCH}/README.md`, content: 'Something else entirely.' })
+    const [, user, matrix, decisions, readme] = linesOf(world)
+    expect(user).toMatchObject({ input: { old_chars: 14, new_chars: 43 }, added: 'A new rule stands beside it.' })
+    expect(String(matrix?.added).length).toBe(3000)
+    // A section that is no Standing one is no part of the corpus.
+    expect(decisions?.added).toBe('')
+    expect(readme && 'added' in readme).toBe(false)
+  })
+
+  test("the start of an own tool's answer; audit_state has a line; a background call and an agent's prompt size show", { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    on('tool.call', { tool: 'Agent' } as never, (() => ({ result: 'agent answer' })) as never)
+    await startOrch($)
+    await say($, 'go')
+    await own($, 'record_decision', { section: 'Alpha unit', id: 'alpha-2', text: 'Two.' })
+    const audit = String((await own($, 'audit_state')).result)
+    await call($, 'Agent', { description: 'Look', prompt: 'x'.repeat(1234), run_in_background: true })
+    await call($, 'Bash', { command: `cd ${ORCH} && sleep 5`, run_in_background: true })
+    await call($, 'Bash', { command: 'ls', run_in_background: false })
+    const [, decision, state, agent, bash, plain] = linesOf(world)
+    expect(decision).toMatchObject({ input: { text: 'Two.' }, outcome: 'ok' })
+    expect(String(decision?.result)).toContain('alpha-2')
+    expect(state).toMatchObject({ tool: 'audit_state', outcome: 'ok' })
+    expect(String(state?.result).length).toBeLessThan(801)
+    expect(String(state?.result).slice(0, 40)).toBe(audit.slice(0, 40))
+    expect(agent?.input).toEqual({ description: 'Look', run_in_background: true, prompt_chars: 1234 })
+    expect(agent && 'result' in agent).toBe(false)
+    // The command as the engine hands it on: the record takes nothing off it.
+    expect(bash?.input).toEqual({ command: `cd ${ORCH} && sleep 5`, run_in_background: true })
+    expect(plain?.input).toEqual({ command: 'ls' })
+  })
+
+  test('the closing line names what the read-only calls read, forty at most', { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    on('tool.call', { tool: /^(Read|Grep)$/ } as never, (() => ({ result: 'x' })) as never)
+    await startOrch($)
+    await say($, 'go')
+    await call($, 'Read', { file_path: '/a/b.ts' })
+    await call($, 'Grep', { pattern: 'foo', path: '/a' })
+    await own($, 'read_result', { session_id: SID })
+    await own($, 'list_sessions')
+    await end($)
+    expect(last(world)).toMatchObject({ reads: { Read: 1, Grep: 1, read_result: 1, list_sessions: 1 }, targets: ['Read /a/b.ts', 'Grep foo in /a', `read_result ${SID}`] })
+    expect(readTarget('Glob', { pattern: `**/${'x'.repeat(300)}` })?.length).toBe(120)
+    const many = turnFields({ named: [], reads: {}, targets: Array.from({ length: 45 }, (_, n) => `Read ${n}`), written: 1 }, [])
+    expect([many.targets?.length, many.targets_left_out]).toEqual([40, 5])
+  })
+})
+
+// ---------------------------------------------------------------- review_prompt
+
+const PLACEHOLDERS = ['unit', 'record_file', 'orchestrator_dir', 'rules_file', 'user_file', 'matrix_file', 'decisions_file', 'memory_dir', 'registry', 'scratch_dir']
+const TEMPLATE = `Review. Run in the foreground.\n${PLACEHOLDERS.map(name => `${name}: \`{${name}}\``).join('\n')}\ngit show <commit>:CLAUDE.md in {orchestrator_dir}\n`
+
+describe('review_prompt', () => {
+  /** The template's place in the mod's folder, as the refusal without one names it. */
+  const templateOf = async ($: Engine) => /the template (\S+review-prompt\.md) is missing/.exec(String((await own($, 'review_prompt', { unit: 'Alpha unit' })).deny))?.[1] ?? ''
+
+  test("the unit's turns whole, the prompt filled in, and the launch it is for, which passes the launch guards", { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    await startOrch($)
+    await say($, `start ${'long '.repeat(400)}`)
+    await own($, 'record_decision', { section: 'Alpha unit', id: 'alpha-2', text: 'Two.' })
+    await end($, 'one')
+    await say($, 'other work')
+    await own($, 'record_decision', { section: 'Beta unit', id: 'beta-2', text: 'Two.' })
+    await end($, 'two')
+    await world.clock.advance(60_000)
+    await say($, 'back')
+    await own($, 'record_decision', { section: 'Alpha unit', id: 'alpha-3', text: 'Three.' })
+    const written = world.written.length
+    const path = await templateOf($)
+    expect(path).toEndWith('/review-prompt.md')
+    // Missing: refused, with nothing written but the record's own line of that call.
+    expect(world.written.slice(written).filter(one => !one.path.endsWith(RECORD))).toEqual([])
+    world.files.set(path.replace(/^[A-Za-z]:/, ''), TEMPLATE)
+    const answer = String((await own($, 'review_prompt', { unit: 'Alpha unit' })).result)
+    const copy = `${ORCH}/scratch/alpha-unit/unit-record.jsonl`
+    const rows = (world.files.get(copy) ?? '').split('\n').filter(row => row !== '')
+    const all = (world.files.get(RECORD) ?? '').split('\n')
+    expect(rows.every(row => all.includes(row))).toBe(true)
+    // The first turn's four lines, then the running turn's: its prompt, the decision, the refused call.
+    expect(rows.map(row => (JSON.parse(row) as RecordLine).kind)).toEqual(['prompt', 'tool', 'reply', 'turn', 'prompt', 'tool', 'tool'])
+    expect(rows.join('\n')).not.toContain('other work')
+    expect(answer).toContain(`Record of unit "Alpha unit": ${copy} (2 turns, 7 lines).`)
+    const promptFile = /Prompt: (\S+)/.exec(answer)?.[1] ?? ''
+    expect(promptFile).toMatch(/\/session-control\/runs\/review-alpha-unit-\d{14}\.prompt\.md$/)
+    expect(answer).toContain(`prompt_file ${promptFile}, rules true, dir /w (`)
+    expect(world.files.get(promptFile)).toBe(
+      [
+        'Review. Run in the foreground.', 'unit: `Alpha unit`', `record_file: \`${copy}\``, `orchestrator_dir: \`${ORCH}\``, `rules_file: \`${ORCH}/CLAUDE.md\``, `user_file: \`${HOME}/.claude/CLAUDE.md\``,
+        `matrix_file: \`${ORCH}/model-complexity-matrix.md\``, `decisions_file: \`${ORCH}/agreed-decisions.md\``, `memory_dir: \`${HOME}/.claude/projects/-w-orch/memory\``, `registry: \`${REGISTRY}\``,
+        `scratch_dir: \`${ORCH}/scratch/alpha-unit/review\``, `git show <commit>:CLAUDE.md in ${ORCH}`, '',
+      ].join('\n'),
+    )
+    // Later turns only: the older record file is replaced.
+    const since = linesOf(world).findLast(one => one.kind === 'prompt')?.time
+    expect((await own($, 'review_prompt', { unit: 'Alpha unit', since })).result).toContain('(1 turn, ')
+    expect(world.files.get(copy)).not.toContain('long long')
+    world.launch = { cwd: '/w', sid: SID, isFound: true }
+    const launched = await own($, 'launch_worker', { dir: '/w', model: 'haiku', effort: 'low', title: 'Review', section: 'Alpha unit', config_dir: `${HOME}/.claude`, prompt_file: promptFile, rules: true })
+    expect(launched.deny).toBe(undefined)
+  })
+
+  test('a unit without turns is refused with the units there are; a placeholder without a value is an error, never written', { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    await startOrch($)
+    await say($, 'go')
+    await own($, 'record_decision', { section: 'Alpha unit', id: 'alpha-2', text: 'Two.' })
+    expect((await own($, 'review_prompt', { unit: 'Gamma' })).deny).toContain('No recorded turn of unit "Gamma". Units in the record: Alpha unit; nothing was written')
+    world.files.set((await templateOf($)).replace(/^[A-Za-z]:/, ''), `${TEMPLATE}{model_name}`)
+    expect((await own($, 'review_prompt', { unit: 'Alpha unit' })).deny).toContain('placeholders without a value (model_name); nothing was written')
+    expect([...world.files.keys()].filter(path => path.startsWith(`${ORCH}/scratch/`) || path.includes('/runs/review-'))).toEqual([])
+  })
+
+  test('fillTemplate: a value that looks like a placeholder or a replacement pattern stays as it is', () => {
+    expect(fillTemplate('{unit} and {unit}', { unit: "a {b} $& $1" })).toEqual({ text: 'a {b} $& $1 and a {b} $& $1' })
+    expect(fillTemplate('{a} {b} {a}', { a: '' })).toEqual({ unfilled: ['a', 'b'] })
   })
 })

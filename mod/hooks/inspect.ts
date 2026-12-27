@@ -7,7 +7,7 @@
 // Every answer is bounded.
 
 import type { SessionEntry, SessionRow, SessionRowStatus, SessionSnapshot } from '../types'
-import { classifyResult, elapsedSeconds, entryDevcontainer, formatAge, formatHeader, formatRow, groupLabel, isGeneratedName, paneWidths, projectOf, queueGroups, statusLabel, rowStatus, winPath, wrapLogLine, wrapText } from './core'
+import { classifyResult, elapsedSeconds, entryDevcontainer, formatAge, formatHeader, formatRow, groupLabel, isGeneratedName, paneWidths, projectOf, queueGroups, runCostText, statusLabel, rowStatus, winPath, wrapLogLine, wrapText } from './core'
 import type { PresentedPoint, ProcFacts, QueuedTask, Workspace } from './core'
 import type { NewerFiles } from './host'
 import { REDACTED, redact } from './trace'
@@ -405,7 +405,7 @@ export function readResultText(input: ResultFacts): string {
     const num = (key: string) => (typeof fields[key] === 'number' ? (fields[key] as number) : undefined)
     const duration = num('duration_ms')
     const run = [
-      `cost ${money(num('total_cost_usd'))}`,
+      runCostText(entry, num('total_cost_usd')) ?? `cost ${money(num('total_cost_usd'))}`,
       `duration ${duration === undefined ? '-' : formatAge(duration / 1000)}`,
       `turns ${num('num_turns') ?? '-'}`,
       `is_error ${typeof fields.is_error === 'boolean' ? String(fields.is_error) : '-'}`,

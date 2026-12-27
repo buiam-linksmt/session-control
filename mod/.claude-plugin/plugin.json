@@ -88,7 +88,7 @@
     "unitRecord": {
       "type": "boolean",
       "title": "Orchestrator record",
-      "description": "Append what the orchestrator is asked, does and answers to unit-record.jsonl in the orchestrator directory as it happens, one JSON line each, redacted and shortened, every turn tagged with the units of work (sections of agreed-decisions.md) it concerns, with the hits of a few mechanical rule checks; past 5 MB the file is renamed with its date. The unit_record tool reads it back. Off: nothing is written, no unit_record tool.",
+      "description": "Append what the orchestrator is asked, does and answers to unit-record.jsonl in the orchestrator directory as it happens, one JSON line each, redacted and shortened, every turn tagged with the units of work (sections of agreed-decisions.md) it concerns, with the hits of a few mechanical rule checks; past 5 MB the file is renamed with its date. The unit_record tool reads it back; review_prompt copies a unit's turns to scratch/ and writes the prompt of their independent review. Off: nothing is written, neither tool.",
       "default": true
     },
     "instructionGateModel": {

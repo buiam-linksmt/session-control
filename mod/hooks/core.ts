@@ -2057,6 +2057,27 @@ export function registerEntry(text: string, entry: SessionEntry, mode: 'new' | '
 }
 
 /**
+ * The entry a resume registers with what its session had cost before this run: a result file's total_cost_usd is the
+ * session's running total, so the outcome of the last run, which the resume drops, holds it. An entry without an outcome
+ * (this run is registered already) keeps its figure; null when the last run's outcome had no cost.
+ */
+export function withCostBefore(registryText: string, entry: SessionEntry, mode: 'new' | 'resume'): SessionEntry {
+  const parsed = mode === 'resume' ? parseRegistry(registryText) : undefined
+  const known = parsed?.ok === true ? parsed.entries.find(one => one.session_id === entry.session_id) : undefined
+  if (known?.outcome === undefined) return typeof known?.cost_before_usd === 'number' ? { ...entry, cost_before_usd: known.cost_before_usd } : entry
+  const total = (known.outcome as { costUsd?: unknown } | null)?.costUsd
+  if (typeof total === 'number') return { ...entry, cost_before_usd: total }
+  return known.cost_before_usd === undefined ? entry : { ...entry, cost_before_usd: null }
+}
+
+/** A resumed run's own cost beside its session's total (`run 3.12 USD, session 16.98 USD`); undefined when it cannot be told. */
+export function runCostText(entry: SessionEntry, totalUsd: number | undefined): string | undefined {
+  const before = entry.cost_before_usd
+  if (typeof before !== 'number' || totalUsd === undefined || totalUsd < before) return undefined
+  return `run ${(totalUsd - before).toFixed(2)} USD, session ${totalUsd.toFixed(2)} USD`
+}
+
+/**
  * registerEntry for a worker that ended before the launch read its sessions file, registered from its result file: the
  * entry it wrote (`new`: the one appended; `resume`: each one with its session id) is then as the harvest leaves one
  * (mergeCompletion): no `pid`, `reported` false and, with `finished` (completionWrites on), the outcome and `ended_at`.

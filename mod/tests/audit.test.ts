@@ -407,7 +407,8 @@ const HOME = '/m/home'
 const ORCH = '/m/orch'
 const RUNS = `${HOME}/.claude/session-control/runs`
 const REG = `${HOME}/.claude/headless-sessions.json`
-const OPTIONS = { orchestratorDir: ORCH, registryPath: '~/.claude/headless-sessions.json', completionWrites: false }
+// The orchestrator's record is off: these tests pin what audit_state itself runs and writes, and the record holds a line of the call.
+const OPTIONS = { orchestratorDir: ORCH, registryPath: '~/.claude/headless-sessions.json', completionWrites: false, unitRecord: false }
 
 type Git = 'repo' | 'missing' | 'not-a-repo'
 

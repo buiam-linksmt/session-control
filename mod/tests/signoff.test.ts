@@ -286,6 +286,107 @@ describe('the orchestrator command guard (guard.ts)', () => {
     expect(signoffVerdict('git push --prune origin', 'powershell')?.how).toBe('git push --prune')
   })
 
+  test('signoffVerdict reads past a wrapper and what it takes: each class refused plain is refused behind it, harmless commands pass', () => {
+    const verdict = (command: string) => signoffVerdict(command, 'bash')?.how
+    const wrappers = [
+      'timeout 60', 'timeout -k 5 60', 'timeout -k5 60', 'timeout --signal=KILL 60s', 'timeout --signal KILL 60', 'timeout -s KILL --preserve-status --foreground -v 1.5m', 'timeout "$T"', '/usr/bin/timeout 60',
+      'nice', 'nice -n 10', 'nice -10', 'nice --adjustment=10', 'ionice -c 2 -n 7', 'ionice -t', 'chrt -i 0', 'chrt -o', 'taskset 0x3', 'taskset -c 0-3', 'stdbuf -o L', 'stdbuf -oL -eL',
+      'env X=1', 'env -i -u X A=1', 'env -C /r', 'sudo -n', 'sudo -u bob -E', 'sudo -nu bob', 'sudo -A -H -g grp --', 'doas -u bob', 'time -p', 'nohup', 'setsid -w', 'flock /tmp/l', 'flock -w 5 -n /tmp/l',
+      'xargs -n 1 -P 4', 'xargs -I % ', 'xargs -I {}', 'watch -n 5', 'X=1 sudo -n timeout 60 nice -n 5 env Y=1', 'cd /r && timeout 60',
+    ]
+    for (const [line, how] of [
+      ['git push --force origin x', 'git push --force'],
+      ['git push origin +main', 'git push --force'],
+      ['git -C /r push --force-with-lease', 'git push --force'],
+      ['git push origin --delete x', 'git push --delete'],
+      ['git push origin :refs/tags/v1', 'git push --delete'],
+      ['git push --mirror backup', 'git push --mirror'],
+      ['git push --prune origin', 'git push --prune'],
+      ['git reset --hard origin/main', 'git reset --hard'],
+      ['git clean -xfd', 'git clean -f'],
+      ['git branch -D x', 'git branch -D'],
+      ['git branch --delete --force x', 'git branch -D'],
+    ] as const) {
+      expect({ line, how: verdict(line) }).toEqual({ line, how })
+      for (const wrapper of wrappers) {
+        for (const command of [`${wrapper} ${line}`, `${wrapper} bash -c '${line}'`, `${wrapper} bash -lc "cd /r; ${line}"`]) expect({ command, how: verdict(command) }).toEqual({ command, how })
+      }
+    }
+    for (const wrapper of wrappers) {
+      for (const line of ['git status', 'git log --oneline -3', 'git push origin feature/x', 'git branch -d x', 'echo "git push --force"']) {
+        for (const command of [`${wrapper} ${line}`, `${wrapper} bash -c '${line}'`]) expect({ command, how: verdict(command) }).toEqual({ command, how: undefined })
+      }
+    }
+    // A wrapper that takes a command line itself.
+    for (const command of ["flock /tmp/l -c 'git reset --hard'", "flock -n /tmp/l --command 'git reset --hard'", "watch 'cd /r; git reset --hard'", "env -S 'git reset --hard'", "timeout 60 bash <<'EOF'\ngit reset --hard\nEOF"]) {
+      expect({ command, how: verdict(command) }).toEqual({ command, how: 'git reset --hard' })
+    }
+    // A heredoc behind a wrapper's value stays read as command lines, as it was before the value was understood.
+    expect(verdict("timeout 60 cat > f <<'EOF'\ngit reset --hard\nEOF")).toBe('git reset --hard')
+    expect(signoffVerdict('timeout 60 git push --force', 'powershell')?.how).toBe('git push --force')
+  })
+
+  test('signoffVerdict: git, a shell, an interpreter or a wrapper is never only a wrapper\'s value or operand: what was refused before wrappers were read stays refused', () => {
+    for (const command of [
+      'timeout git push --force', 'timeout -s git push --force', 'if sudo timeout git push --force', 'nice -p xargs -I git push --force', "timeout bash -c 'git push --force'", "nice -n bash -c 'git push --force'",
+      "sudo -c bash -c 'git push --force'", 'timeout bash 5 -c git push --force', 'sudo -C bash -k -c git push --force', 'exec sudo xargs -I git push --force', "timeout -p bash -c 'git push --force'",
+      "timeout -I bash -c 'git push --force'", "timeout -n bash -c 'git push --force'", "nohup timeout bash -c 'git push --force'", 'time timeout -s xargs -I git push --force', "env time timeout bash -c 'git push --force'",
+      "sudo sudo nice -n bash -c 'git push --force'", "exec -k exec exec timeout bash -c 'git push --force'", 'sudo -u git git push --force', 'sudo -u node git push --force',
+    ]) {
+      expect({ command, how: signoffVerdict(command, 'bash')?.how }).toEqual({ command, how: 'git push --force' })
+    }
+    // The user named git: a false refusal that stays.
+    expect(signoffVerdict('sudo -u git reset --hard', 'bash')?.how).toBe('git reset --hard')
+  })
+
+  test('signoffVerdict reads the command behind the programs that run one elsewhere or as another user, behind a redirection and in find -exec', () => {
+    const verdict = (command: string) => signoffVerdict(command, 'bash')?.how
+    const refused = [
+      ['git push --force origin x', 'git push --force'],
+      ['git -C /r push origin :x', 'git push --delete'],
+      ['git push --mirror backup', 'git push --mirror'],
+      ['git push --prune origin', 'git push --prune'],
+      ['git reset --hard', 'git reset --hard'],
+      ['git clean -fd', 'git clean -f'],
+      ['git branch -D x', 'git branch -D'],
+    ] as const
+    const harmless = ['git status', 'git push origin feature/x', 'git branch -d x']
+    const prefixes = [
+      '</dev/null', '< /dev/null timeout 5', 'nohup </dev/null', '2>/dev/null timeout 5', 'gtimeout -k 5 60', 'runuser -u bob --', 'runuser -u bob', 'setpriv --reuid 1000 --clear-groups', 'setpriv --reuid=1000 --no-new-privs',
+      'chroot /mnt', 'chroot --userspec=a:b /mnt', 'unshare -r -n', 'unshare --mount-proc -pf', 'systemd-run --user --scope', 'systemd-run --user -p A=1 --unit x', 'numactl -N 0 -m 0', 'numactl --cpunodebind=0',
+      'strace -f -o /tmp/x', 'strace -e trace=file', 'caffeinate -i', 'caffeinate -t 60', 'unbuffer -p', 'find . -exec', 'find . -name .git -execdir', 'find . -ok', 'parallel -j 4', 'parallel --jobs 4 --bar',
+      'ssh h', 'ssh -p 22 -i k u@h', 'ssh -tt h --', 'docker exec c', 'docker exec -it -w /r c', 'docker exec --user bob -e A=1 c', 'docker run --rm -v a:b -w /r alpine', 'docker run -it --name x --network host alpine',
+      'devcontainer exec --workspace-folder .', 'devcontainer exec --workspace-folder=. --remote-env A=1',
+    ]
+    for (const prefix of prefixes) {
+      for (const [line, how] of refused) for (const command of [`${prefix} ${line}`, `${prefix} bash -lc 'cd /r && ${line}'`]) expect({ command, how: verdict(command) }).toEqual({ command, how })
+      for (const line of [...harmless, 'echo "git push --force"']) expect({ command: `${prefix} ${line}`, how: verdict(`${prefix} ${line}`) }).toEqual({ command: `${prefix} ${line}`, how: undefined })
+    }
+    const givenALine = ['bash -c --', 'sh -c --', 'zsh -c --', 'dash -c --', 'su -c', 'su bob -c', 'su - bob -c', 'su bob --command', 'runuser -l bob -c', 'script -c', 'script -qec', 'ssh h', 'docker exec c sh -c', 'parallel']
+    for (const prefix of givenALine) {
+      for (const [line, how] of refused) expect({ prefix, line, how: verdict(`${prefix} 'cd /r; ${line}'`) }).toEqual({ prefix, line, how })
+      for (const line of harmless) expect({ prefix, line, how: verdict(`${prefix} 'cd /r; ${line}'`) }).toEqual({ prefix, line, how: undefined })
+    }
+    for (const command of [
+      'find . -name x -exec git -C {} reset --hard \\;', "find . -exec git -C {} reset --hard ';'", "find . -exec sh -c 'cd {} && git reset --hard' \\;", 'find . -exec echo {} \\; -exec git reset --hard \\;', 'find . -exec git reset --hard {} +',
+      'ls | xargs -I{} git -C {} reset --hard', 'parallel git -C {} reset --hard ::: a b', "script -c 'git reset --hard' /dev/null", "script /dev/null -c 'git reset --hard'", "su -c 'git reset --hard' bob", "su bob --command='git reset --hard'",
+      "ssh h <<'E'\ngit reset --hard\nE", "ssh h bash -s <<'E'\ngit reset --hard\nE", "docker exec -i c sh <<'E'\ngit reset --hard\nE",
+    ]) {
+      expect({ command, how: verdict(command) }).toEqual({ command, how: 'git reset --hard' })
+    }
+    for (const command of [
+      "find . -name 'git push --force'", "find . -exec grep -l 'git push --force' {} \\;", 'find . -type d -name .git -exec dirname {} \\;', "ssh h 'grep \"git push --force\" log'", "docker exec c grep 'git reset --hard' f", 'docker logs git',
+      'docker build -t git reset --hard', 'script git.log', "git commit -m 'su -c git push --force'",
+    ]) {
+      expect({ command, how: verdict(command) }).toEqual({ command, how: undefined })
+    }
+  })
+
+  test('signoffVerdict ends on a long nesting: a line inside is read once per depth', () => {
+    // Read again at every level, 30 of them ask for millions of readings.
+    expect(signoffVerdict(`${'bash -c -- '.repeat(30)}git status`, 'bash')).toBe(undefined)
+  })
+
   test('signoffVerdict reads the command as the helper-file guard does: nested shells and substitutions are code; heredoc bodies and quoted arguments are text', () => {
     for (const command of ['cd /r && git push --force', 'bash -c "git push -f origin x"', 'echo "$(git reset --hard)"', "bash <<'EOF'\ngit reset --hard\nEOF", 'pwsh -c "git branch -D x"', 'sudo git clean -fd']) {
       expect({ command, isRefused: signoffVerdict(command, 'bash') !== undefined }).toEqual({ command, isRefused: true })
