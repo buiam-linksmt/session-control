@@ -501,7 +501,7 @@ a sign-off item is involved. A finding about a case the setup in use never meets
 code), is a known limit in the report, with the option that changes nothing: never asked or fixed; a question reaches the user only when its answer changes what happens next for the goal.
 A question is about the design; how a test proves an implementation (its bounds, time limits, host, shape) and how a
 worker or a skill reaches the stated goal (which data, components, settings, what a fix covers) are decided without
-one, with the least that reaches the goal, recorded as mine and told in the summary.
+one, with the least that reaches the goal, recorded with `record_decision` as mine when taken and told in the summary.
 
 **The compliance table** (Scope) goes under `COMPLIANCE` in the summary of the unit it checks, one row per
 decision in plain words; every deviation becomes an open point.
