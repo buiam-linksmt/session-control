@@ -382,9 +382,9 @@ describe('the orchestrator command guard (guard.ts)', () => {
     }
   })
 
-  test('signoffVerdict ends on a long nesting: a line inside is read once per depth', () => {
+  test('signoffVerdict ends on a long nesting: 30 shells inside one another are refused as unread', () => {
     // Read again at every level, 30 of them ask for millions of readings.
-    expect(signoffVerdict(`${'bash -c -- '.repeat(30)}git status`, 'bash')).toBe(undefined)
+    expect(signoffVerdict(`${'bash -c -- '.repeat(30)}git status`, 'bash')?.isUnread).toBe(true)
   })
 
   test('signoffVerdict reads the command as the helper-file guard does: nested shells and substitutions are code; heredoc bodies and quoted arguments are text', () => {
@@ -434,6 +434,13 @@ describe('the sign-off guard through the plugin', () => {
     expect((await call('Bash', { command: 'git push --mirror backup' })).deny).toStartWith('session-control: refused by the sign-off guard: git push --mirror is a mirror push')
     expect((await call('Bash', { command: 'git -C /w/work push --prune origin' })).deny).toStartWith('session-control: refused by the sign-off guard: git push --prune is deleting')
     expect((await call('Bash', { command: 'git fetch --prune origin' })).isPassed).toBe(true)
+  })
+
+  test('the orchestrator session: a command too deep to read is refused with the way out', { options: OPTIONS }, async ($, on) => {
+    const { call } = await started($, on)
+    const answer = await call('Bash', { command: `${'eval '.repeat(30)}git status` })
+    expect(answer.isPassed).toBe(false)
+    expect(answer.deny).toContain('too deep or too long for the guard to read (Bash). Write it more simply')
   })
 
   test('another directory\'s session: the command guard does nothing', { options: OPTIONS }, async ($, on) => {
