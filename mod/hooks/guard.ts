@@ -43,8 +43,12 @@ type Segment = { words: Word[]; outputs: Word[]; isPiped: boolean; isSubstitutio
  * none). Quotes go: single quotes keep everything, double quotes and a backslash escape (PowerShell: the backtick)
  * the next character, a line break goes with it. A word that holds `$` or a backtick substitution outside single quotes is marked expanded, one
  * that a quote contributed to is marked quoted.
+ *
+ * With `isWhole` an expansion stays in its word: a `${...}`, `$(...)`, backtick pair or `<(...)`, a brace or a
+ * parenthesis inside a word (PowerShell: a parenthesis among the arguments) splits nothing, and `$'...'` reads as its
+ * text. The code inside a `$(...)`, a `<(...)` or a PowerShell parenthesis goes to `inner`.
  */
-function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment[] {
+function segmentsOf(command: string, isPowerShell: boolean, work: Work, isWhole = false, inner: string[] = []): Segment[] {
   const segments: Segment[] = []
   let words: Word[] = []
   let outputs: Word[] = []
@@ -60,6 +64,7 @@ function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment
   const groups: number[] = []
   let opened = 0
   const escape = isPowerShell ? '`' : '\\'
+  const pairs = isWhole ? pairsOf(command, isPowerShell, work) : new Map<number, number>()
   const flush = () => {
     if (!isWord) return
     const one = { text: word, isExpanded, isQuoted }
@@ -104,14 +109,21 @@ function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment
       isWord = true
       isQuoted = true
       for (at++; at < command.length && command[at] !== '"'; at++) {
-        const inner = command[at] ?? ''
-        if (inner === escape && at + 1 < command.length) {
+        const one = command[at] ?? ''
+        if (one === escape && at + 1 < command.length) {
           at++
           if (command[at] !== '\n') word += command[at] ?? ''
           continue
         }
-        if (inner === '$' || inner === '`') isExpanded = true
-        word += inner
+        if (one === '$' || one === '`') isExpanded = true
+        const close = pairs.get(at)
+        if (close !== undefined) {
+          if (one === '(' && (isPowerShell || command[at + 1] !== '(')) inner.push(command.slice(at + 1, close))
+          word += command.slice(at, close + 1)
+          at = close
+          continue
+        }
+        word += one
       }
       continue
     }
@@ -127,6 +139,35 @@ function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment
       const end = command.indexOf('\n', at)
       at = end < 0 ? command.length : end - 1
       continue
+    }
+    if (isWhole && !isPowerShell && char === '$' && (next === "'" || next === '"')) {
+      if (next === '"') continue
+      const stop = ansiEnd(command, at + 2)
+      word += ansiText(command.slice(at + 2, stop))
+      isWord = true
+      isQuoted = true
+      at = stop
+      continue
+    }
+    if (isWhole) {
+      const close = pairs.get(at)
+      // A parenthesis at the start of a word is a subshell, `$(` and `${` are met at their second character.
+      const isInWord = char === '`' || isWord || (char === '(' && (pendingOutput || (isPowerShell && words.length > 0)))
+      if (close !== undefined && isInWord) {
+        if (char === '(' && (isPowerShell || pendingOutput || /[$<]$/.test(word)) && (isPowerShell || next !== '(')) inner.push(command.slice(at + 1, close))
+        if (char !== '(' || command[at - 1] === '$') isExpanded = true
+        word += command.slice(at, close + 1)
+        isWord = true
+        at = close
+        continue
+      }
+      // Bash: a brace groups commands only as a word of its own, or after a function's `()`.
+      const isGroup = char === '{' ? (!isWord || word.endsWith(')')) && /^\s?$/.test(next) : !isWord
+      if ((char === '{' || char === '}') && !isPowerShell && !isGroup) {
+        word += char
+        isWord = true
+        continue
+      }
     }
     if (!isPowerShell && char === '<' && next === '<' && command[at + 2] === '<') {
       // A here-string: the next word is the command's standard input; it stays among the words, as before.
@@ -184,6 +225,82 @@ function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment
   return segments
 }
 
+/**
+ * Where each `(`, each `{` of a `${` and each backtick (Bash) that is closed again closes, by their places in a command.
+ * One pass, past quotes, comments and the heredocs inside a `$(...)`, so one left open costs no second look.
+ */
+function pairsOf(command: string, isPowerShell: boolean, work: Work): Map<number, number> {
+  const pairs = new Map<number, number>()
+  const open: { char: string; at: number; isArithmetic?: boolean }[] = []
+  const pending: { delimiter: string; isTabbed: boolean }[] = []
+  const escape = isPowerShell ? '`' : '\\'
+  let ticks = 0
+  const closeAt = (chars: string, at: number) => {
+    // Up to the nearest double quote what is still open inside is left open.
+    let index = open.length - 1
+    while (index >= 0 && open[index]?.char !== chars && open[index]?.char !== '"') index--
+    spend(work, open.length - 1 - index)
+    if (open[index]?.char !== chars) return
+    for (const one of open.splice(index)) {
+      if (one.char === '`') ticks--
+      if (one.char === chars) pairs.set(one.at, at)
+    }
+  }
+  for (let at = 0; at < command.length; at++) {
+    const char = command[at] ?? ''
+    const next = command[at + 1] ?? ''
+    const top = open.at(-1)
+    const isDouble = top?.char === '"' || (top?.char === '{' && open.at(-2)?.char === '"')
+    if (char === escape) at++
+    else if (char === '"') {
+      if (top?.char === '"') open.pop()
+      else open.push({ char, at })
+    } else if (char === "'" && !isDouble) {
+      const end = !isPowerShell && command[at - 1] === '$' ? ansiEnd(command, at + 1) : command.indexOf("'", at + 1)
+      at = end < 0 ? command.length : end
+    } else if (char === '`') {
+      if (ticks > 0) {
+        while (open.at(-1)?.char !== '`') open.pop()
+        pairs.set(open.pop()?.at ?? at, at)
+        ticks--
+      } else {
+        open.push({ char, at })
+        ticks++
+      }
+    } else if (char === '{' && command[at - 1] === '$') open.push({ char, at })
+    else if (char === '(' && (!isDouble || command[at - 1] === '$')) open.push({ char, at, isArithmetic: top?.isArithmetic === true || next === '(' })
+    else if (char === '}') closeAt('{', at)
+    else if (char === ')') closeAt('(', at)
+    else if (char === '\n') for (const one of pending.splice(0)) at = heredocBody(command, at + 1, one).next - 1
+    else if (!isDouble && char === '#' && /^[\s;&|()<>]?$/.test(command[at - 1] ?? '')) {
+      const end = command.indexOf('\n', at)
+      at = end < 0 ? command.length : end - 1
+    } else if (!isPowerShell && !isDouble && char === '<' && next === '<') {
+      const found = command[at + 2] === '<' || top?.isArithmetic === true ? undefined : heredocAt(command, at + 2)
+      if (found === undefined) at += command[at + 2] === '<' ? 2 : 1
+      else {
+        pending.push(found)
+        at = found.end - 1
+      }
+    }
+  }
+  return pairs
+}
+
+/** Where a `$'...'` ends whose text begins at a place: a backslash keeps the next character. */
+function ansiEnd(command: string, from: number): number {
+  let end = from
+  while (end < command.length && command[end] !== "'") end += command[end] === '\\' ? 2 : 1
+  return Math.min(end, command.length)
+}
+
+const ANSI: Readonly<Record<string, string>> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
+/** The text a `$'...'` stands for. */
+const ansiText = (text: string) =>
+  text.replace(/\\(?:x([0-9a-f]{1,2})|u([0-9a-f]{1,4})|([0-7]{1,3})|([\s\S]))/gi, (_all, hex?: string, unicode?: string, octal?: string, one?: string) =>
+    one !== undefined ? (ANSI[one] ?? one) : String.fromCharCode(octal !== undefined ? parseInt(octal, 8) : parseInt(hex ?? unicode ?? '0', 16))
+  )
+
 // ---------------------------------------------------------------- heredocs and substitutions (Bash)
 
 /**
@@ -191,6 +308,51 @@ function segmentsOf(command: string, isPowerShell: boolean, work: Work): Segment
  * literal text, nothing in it runs) and the mark its operator left in the command's text, a word of its own.
  */
 type Heredoc = { body: string; isQuoted: boolean; mark: string }
+
+/** The delimiter after a heredoc's `<<`, and where it ends; undefined when none stands there. */
+function heredocAt(command: string, from: number): { delimiter: string; isQuoted: boolean; isTabbed: boolean; end: number } | undefined {
+  let end = from
+  const isTabbed = command[end] === '-'
+  if (isTabbed) end++
+  while (command[end] === ' ' || command[end] === '\t') end++
+  let delimiter = ''
+  let isQuoted = false
+  while (end < command.length && !/[\s;&|<>()]/.test(command[end] ?? '')) {
+    const one = command[end] ?? ''
+    if (one === "'" || one === '"') {
+      isQuoted = true
+      const close = command.indexOf(one, end + 1)
+      const stop = close < 0 ? command.length : close
+      delimiter += command.slice(end + 1, stop)
+      end = stop + 1
+      continue
+    }
+    if (one === '\\') {
+      isQuoted = true
+      delimiter += command[end + 1] ?? ''
+      end += 2
+      continue
+    }
+    delimiter += one
+    end++
+  }
+  return delimiter === '' ? undefined : { delimiter, isQuoted, isTabbed, end }
+}
+
+/** The body of a heredoc whose first line begins at a place, and where the line after its delimiter begins. */
+function heredocBody(command: string, from: number, { delimiter, isTabbed }: { delimiter: string; isTabbed: boolean }): { body: string; next: number } {
+  const lines: string[] = []
+  let next = from
+  while (next < command.length) {
+    const end = command.indexOf('\n', next)
+    const stop = end < 0 ? command.length : end
+    const line = command.slice(next, stop)
+    next = stop + 1
+    if ((isTabbed ? line.replace(/^\t+/, '') : line) === delimiter) break
+    lines.push(line)
+  }
+  return { body: lines.join('\n'), next }
+}
 
 const heredocMark = (index: number) => `\u0002${index}\u0003`
 
@@ -265,36 +427,13 @@ export function cutHeredocs(command: string): { text: string; heredocs: Heredoc[
       continue
     }
     if (char === '<' && next === '<' && arithmetic === 0) {
-      let end = at + 2
-      const isTabbed = command[end] === '-'
-      if (isTabbed) end++
-      while (command[end] === ' ' || command[end] === '\t') end++
-      let delimiter = ''
-      let isQuoted = false
-      while (end < command.length && !/[\s;&|<>()]/.test(command[end] ?? '')) {
-        const one = command[end] ?? ''
-        if (one === "'" || one === '"') {
-          isQuoted = true
-          const close = command.indexOf(one, end + 1)
-          const stop = close < 0 ? command.length : close
-          delimiter += command.slice(end + 1, stop)
-          end = stop + 1
-          continue
-        }
-        if (one === '\\') {
-          isQuoted = true
-          delimiter += command[end + 1] ?? ''
-          end += 2
-          continue
-        }
-        delimiter += one
-        end++
-      }
-      if (delimiter === '') {
+      const found = heredocAt(command, at + 2)
+      if (found === undefined) {
         out += '<<'
         at++
         continue
       }
+      const { delimiter, isQuoted, isTabbed, end } = found
       const mark = heredocMark(heredocs.length + pending.length)
       pending.push({ delimiter, isQuoted, isTabbed, mark })
       out += ` ${mark} `
@@ -306,16 +445,9 @@ export function cutHeredocs(command: string): { text: string; heredocs: Heredoc[
       out += '\n'
       let from = at + 1
       for (const one of pending) {
-        const lines: string[] = []
-        while (from < command.length) {
-          const end = command.indexOf('\n', from)
-          const stop = end < 0 ? command.length : end
-          const line = command.slice(from, stop)
-          from = stop + 1
-          if ((one.isTabbed ? line.replace(/^\t+/, '') : line) === one.delimiter) break
-          lines.push(line)
-        }
-        heredocs.push({ body: lines.join('\n'), isQuoted: one.isQuoted, mark: one.mark })
+        const { body, next } = heredocBody(command, from, one)
+        from = next
+        heredocs.push({ body, isQuoted: one.isQuoted, mark: one.mark })
       }
       pending.length = 0
       at = from - 1
@@ -386,7 +518,7 @@ const KEYWORDS = new Set(['&', '.', 'do', 'then', 'else', 'elif', 'if', 'while',
  * replaces the operands. `code`: what runs is a command line of its own, the text after that option (one word, or with
  * `isJoined` all that follow), or with `rest` all that is left. `split`: the text after that option is split into words
  * that stand before the ones left. `line`: with one of these options what is left is also read as a command line, and
- * for a `rest` wrapper as the command's own words. `program`: the option whose value is the program that gets what is
+ * for a `rest` wrapper as the command's own words; `true`: always. `program`: the option whose value is the program that gets what is
  * left as its arguments. `subs`: only these subcommands run a command.
  */
 type Wrapper = {
@@ -398,11 +530,35 @@ type Wrapper = {
   insteadOfOperand?: { short: string; long: string }
   code?: { short: string; long: readonly string[]; isJoined?: boolean } | 'rest'
   split?: { short: string; long: readonly string[] }
-  line?: { short: string; long: readonly string[] }
+  line?: { short: string; long: readonly string[] } | true
   program?: string
   subs?: ReadonlyMap<string, Wrapper>
 }
 
+const DOCKER_EXEC: Wrapper = { short: 'euw', long: ['detach-keys', 'env', 'env-file', 'user', 'workdir'], operands: 1 }
+// Every long option of docker run takes a value but these.
+const DOCKER_RUN: Wrapper = { short: 'acehlmpuvw', flags: ['detach', 'disable-content-trust', 'help', 'init', 'interactive', 'no-healthcheck', 'oom-kill-disable', 'privileged', 'publish-all', 'quiet', 'read-only', 'rm', 'sig-proxy', 'tty', 'use-api-socket'], operands: 1, program: 'entrypoint' }
+const COMPOSE: Wrapper = {
+  short: 'fp',
+  long: ['file', 'project-name', 'profile', 'env-file', 'project-directory', 'ansi', 'progress', 'parallel'],
+  subs: new Map<string, Wrapper>([
+    ['exec', { short: 'euw', long: ['env', 'index', 'user', 'workdir'], operands: 1 }],
+    ['run', { short: 'elpuvw', long: ['cap-add', 'cap-drop', 'env', 'env-from-file', 'label', 'name', 'publish', 'pull', 'user', 'volume', 'workdir', 'entrypoint'], operands: 1, program: 'entrypoint' }],
+  ]),
+}
+const DOCKER: Wrapper = {
+  short: 'Hcl',
+  long: ['host', 'context', 'config', 'log-level', 'tlscacert', 'tlscert', 'tlskey', 'connection', 'url', 'identity', 'root', 'runroot'],
+  subs: new Map<string, Wrapper>([
+    ['exec', DOCKER_EXEC],
+    ['run', DOCKER_RUN],
+    ['container', { subs: new Map([['exec', DOCKER_EXEC], ['run', DOCKER_RUN]]) }],
+    ['compose', COMPOSE],
+  ]),
+}
+const KUBECTL = ['namespace', 'context', 'cluster', 'kubeconfig', 'server', 'user', 'token', 'as', 'as-group', 'request-timeout']
+// It hands what follows to a shell; with -e it runs the words.
+const WSL: Wrapper = { short: 'du', long: ['distribution', 'distribution-id', 'user', 'cd', 'shell-type'], line: true }
 const TIMEOUT: Wrapper = { short: 'ks', long: ['kill-after', 'signal'], operands: 1 }
 const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map<string, Wrapper>([
   ['timeout', TIMEOUT],
@@ -448,18 +604,16 @@ const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map<string, Wrapper>([
   ],
   ['watch', { short: 'nqs', long: ['interval', 'equexit', 'shotsdir'], code: 'rest', line: { short: 'x', long: ['exec'] } }],
   ['ssh', { short: 'BbcDEeFIiJLlmOoPpQRSWw', operands: 1, code: 'rest' }],
-  [
-    'docker',
-    {
-      short: 'Hcl',
-      long: ['host', 'context', 'config', 'log-level', 'tlscacert', 'tlscert', 'tlskey'],
-      subs: new Map<string, Wrapper>([
-        ['exec', { short: 'euw', long: ['detach-keys', 'env', 'env-file', 'user', 'workdir'], operands: 1 }],
-        // Every long option of docker run takes a value but these.
-        ['run', { short: 'acehlmpuvw', flags: ['detach', 'disable-content-trust', 'help', 'init', 'interactive', 'no-healthcheck', 'oom-kill-disable', 'privileged', 'publish-all', 'quiet', 'read-only', 'rm', 'sig-proxy', 'tty', 'use-api-socket'], operands: 1, program: 'entrypoint' }],
-      ]),
-    },
-  ],
+  ['docker', DOCKER],
+  ['podman', DOCKER],
+  ['docker-compose', COMPOSE],
+  ['kubectl', { short: 'ns', long: KUBECTL, subs: new Map<string, Wrapper>([['exec', { short: 'cfns', long: ['container', 'filename', 'pod-running-timeout', ...KUBECTL], operands: 1 }]]) }],
+  ['wsl', WSL],
+  ['wsl.exe', WSL],
+  ['sshpass', { short: 'pfdP' }],
+  ['ssh-agent', { short: 'aEOPt' }],
+  ['pkexec', { long: ['user'] }],
+  ['nsenter', { short: 'tSG', long: ['target', 'setuid', 'setgid'] }],
   [
     'devcontainer',
     {
@@ -477,10 +631,13 @@ const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map<string, Wrapper>([
 const PLAIN_WRAPPERS = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'xargs', 'busybox'])
 
 const baseName = (word: string) => word.replace(/^.*[\\/]/, '').toLowerCase()
-const isAssignment = (word: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)
+const isAssignment = (word: string) => /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(word)
+/** Names read as commands where a command stands, but as values where a value does: in both readings of the wrappers. */
+const LATER = /^(podman|docker-compose|kubectl|wsl|wsl\.exe|sshpass|ssh-agent|pkexec|nsenter|ash|(ba|da|z|k|fi|a)?sh\.exe)$/
 /** A word that names a command the guard knows: the strict reading takes it for no option's value and no operand. */
 const isKnownCommand = (word: string) => {
   const name = baseName(word)
+  if (LATER.test(name)) return false
   return /^git(\.exe)?$/.test(name) || SHELLS.test(name) || POWERSHELLS.test(name) || INTERPRETERS.test(name) || WRAPPERS.has(name)
 }
 /** How many words an input redirection takes that stands at a word: `<f`, `< f`, `<<< x`, a cut heredoc's mark; 0 when none does. */
@@ -500,18 +657,20 @@ function pastWrapper(words: readonly string[], from: number, wrapper: Wrapper, i
   const { short = '', long = [], flags, code, split, insteadOfOperand: instead, line } = wrapper
   const own = split ?? (typeof code === 'object' ? code : undefined)
   const isCommand = (word: string) => isStrict && isKnownCommand(word)
+  // Command lines behind an abbreviated option (`su --session-comm '...'`), read beside what the words say without it.
+  const abbreviated: string[] = []
   const codeFrom = (joined: string | undefined, at: number): Past => {
     const given = [...(joined === undefined ? [] : [joined]), ...words.slice(at + 1)]
-    if (split === undefined) return { at, code: given.slice(0, typeof code === 'object' && code.isJoined === true ? undefined : 1).join(' '), lines: [], isBodyRead: true }
+    if (split === undefined) return { at, code: given.slice(0, typeof code === 'object' && code.isJoined === true ? undefined : 1).join(' '), lines: abbreviated, isBodyRead: true }
     // `env -S`: the text is split as quotes say, the words after it stay as they are; what comes out is env's again. Read as a line too, the stricter way.
     const parts = segmentsOf(given[0] ?? '', false, work).flatMap(textsOf)
-    return { at: from - 1, words: [...words.slice(0, from), ...parts, ...given.slice(1)], lines: [given.join(' ')], isBodyRead: true }
+    return { at: from - 1, words: [...words.slice(0, from), ...parts, ...given.slice(1)], lines: [...abbreviated, given.join(' ')], isBodyRead: true }
   }
   let at = from
   let left = wrapper.operands ?? 0
   let isBodyRead = false
   let isOptions = true
-  let isLine = false
+  let isLine = line === true
   let program = ''
   for (; at < words.length; at++) {
     const word = words[at] ?? ''
@@ -536,15 +695,19 @@ function pastWrapper(words: readonly string[], from: number, wrapper: Wrapper, i
     if (word.startsWith('--')) {
       const [name = '', ...value] = word.slice(2).split('=')
       if (own?.long.includes(name)) return codeFrom(value.length > 0 ? value.join('=') : undefined, at)
+      if (name !== '' && own?.long.some(one => one.startsWith(name))) {
+        spend(work, words.length - at)
+        abbreviated.push([...(value.length > 0 ? [value.join('=')] : []), ...words.slice(at + 1)].join(' '))
+      }
       if (name === instead?.long) left = 0
-      if (line?.long.includes(name)) isLine = true
+      if (line !== true && line?.long.includes(name)) isLine = true
       if (name === wrapper.program) program = value.length > 0 ? value.join('=') : (words[at + 1] ?? '')
       if (value.length > 0 || (flags === undefined ? !long.includes(name) : flags.includes(name))) continue
     } else {
       // The first letter of a cluster that takes a value takes the rest of the word, or the next word when it ends it.
       const letters = word.slice(1)
       const found = [...letters].findIndex(letter => short.includes(letter) || letter === own?.short)
-      if ([...letters.slice(0, found < 0 ? undefined : found)].some(letter => line?.short.includes(letter))) isLine = true
+      if (line !== true && [...letters.slice(0, found < 0 ? undefined : found)].some(letter => line?.short.includes(letter))) isLine = true
       if (found < 0) continue
       const joined = letters.slice(found + 1)
       if (letters[found] === own?.short) return codeFrom(joined === '' ? undefined : joined, at)
@@ -562,23 +725,25 @@ function pastWrapper(words: readonly string[], from: number, wrapper: Wrapper, i
     const sub = wrapper.subs.get(words[at] ?? '')
     return sub === undefined ? undefined : pastWrapper(words, at + 1, sub, isStrict, work)
   }
-  const past: Past = { at, lines: [], isBodyRead: isBodyRead || at - from > 1 }
+  const past: Past = { at, lines: abbreviated, isBodyRead: isBodyRead || at - from > 1 }
   if (program === '' && !isLine && (code !== 'rest' || at === words.length)) return past
   spend(work, words.length - at)
   const rest = words.slice(at)
   if (program !== '') return { ...past, at: 0, words: [program, ...rest] }
-  return isLine ? { ...past, lines: [rest.join(' ')] } : { ...past, code: rest.join(' ') }
+  return isLine ? { ...past, lines: [...abbreviated, rest.join(' ')] } : { ...past, code: rest.join(' ') }
 }
 
 /** Interpreters: a heredoc or here-string one of them reads is its code, not a command line. */
 const INTERPRETERS = /^(python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|lua|awk|gawk|mawk|nawk)$/
 
 /** Shells whose -c (PowerShell -Command) text is a command line of its own. */
-const SHELLS = /^(bash|sh|dash|zsh|ksh|fish|cmd|cmd\.exe)$/
+const SHELLS = /^((bash|sh|ash|dash|zsh|ksh|fish)(\.exe)?|cmd|cmd\.exe)$/
 const POWERSHELLS = /^(powershell|powershell\.exe|pwsh|pwsh\.exe)$/
 /** The option before a shell's code: a cluster that holds `c` (`-c`, `-lc`, `-ce`). */
 const SHELL_CODE = /^(-[a-z]*c[a-z]*|\/c|\/k)$/i
-const POWERSHELL_CODE = /^-(c|command)$/i
+const POWERSHELL_CODE = /^-c(o(m(m(a(nd?)?)?)?)?)?$/i
+/** PowerShell's own options that take a value; with -File what follows is a script file. */
+const POWERSHELL_VALUE = /^-(ex\w*|ep|w\w*|v\w*|inp\w*|if|o\w*|cu\w*|config\w*|settings\w*|psc\w*)$/i
 
 /** The words from a shell's code on, past the option at `at` and those after it, with the value each `o` takes (`bash -ceo pipefail '...'`, `bash -c -- '...'`). */
 function shellCode(args: readonly string[], at: number): string[] {
@@ -636,8 +801,10 @@ function commandOf(given: readonly string[], isStrict: boolean, work: Work): Com
     } else if (redirectionAt(word) > 0) {
       at += redirectionAt(word)
       isBodyRead = true
-    } else if (isAssignment(word)) at++
-    else if (KEYWORDS.has(word.toLowerCase())) {
+    } else if (isAssignment(word)) {
+      at++
+      isBodyRead ||= /^\w+\+=/.test(word)
+    } else if (KEYWORDS.has(word.toLowerCase())) {
       at++
       while ((words[at] ?? '').startsWith('-')) at++
     } else break
@@ -710,7 +877,13 @@ export type SignoffHit = { how: string; what: string; isUnread?: true }
 const GIT_OPTION_WITH_VALUE = /^(-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env)$/
 
 /** A short option cluster (`-fu`, `-df`) that holds a letter. */
-const hasShort = (arg: string, letter: string) => /^-[a-zA-Z]+$/.test(arg) && arg.slice(1).includes(letter)
+const hasShort = (arg: string, letter: string) => /^-[a-zA-Z0-9]+$/.test(arg) && arg.slice(1).includes(letter)
+
+/** Whether an argument is one of these long options, or a shortened one, as git takes it (`--forc`; `--dry-run` begins none). */
+const isLong = (arg: string, ...names: string[]) => {
+  const given = arg.replace(/=[^]*$/, '')
+  return given.length > 2 && names.some(name => name.startsWith(given))
+}
 
 /**
  * The sign-off action a git command runs, or undefined: a push with --force, -f, --force-with-lease or a `+` refspec
@@ -724,28 +897,60 @@ export function gitSignoffAction(args: readonly string[]): SignoffHit | undefine
   const sub = args[at] ?? ''
   const rest = args.slice(at + 1)
   if (sub === 'push') {
-    if (rest.some(arg => arg === '--force' || arg.startsWith('--force-with-lease') || hasShort(arg, 'f') || /^\+./.test(arg))) return { how: 'git push --force', what: 'a force-push or history rewrite' }
-    if (rest.some(arg => arg === '--delete' || hasShort(arg, 'd') || /^:./.test(arg))) return { how: 'git push --delete', what: 'deleting a remote branch or tag' }
-    if (rest.includes('--mirror')) return { how: 'git push --mirror', what: 'a mirror push, which overwrites and deletes remote refs' }
-    if (rest.includes('--prune')) return { how: 'git push --prune', what: 'deleting the remote branches that have no local counterpart' }
+    if (rest.some(arg => isLong(arg, '--force', '--force-with-lease') || arg.startsWith('--force-with-lease') || hasShort(arg, 'f') || /^\+./.test(arg))) return { how: 'git push --force', what: 'a force-push or history rewrite' }
+    if (rest.some(arg => isLong(arg, '--delete') || hasShort(arg, 'd') || /^:./.test(arg))) return { how: 'git push --delete', what: 'deleting a remote branch or tag' }
+    if (rest.some(arg => isLong(arg, '--mirror'))) return { how: 'git push --mirror', what: 'a mirror push, which overwrites and deletes remote refs' }
+    if (rest.some(arg => isLong(arg, '--prune'))) return { how: 'git push --prune', what: 'deleting the remote branches that have no local counterpart' }
   }
-  if (sub === 'reset' && rest.includes('--hard')) return { how: 'git reset --hard', what: 'reset --hard over uncommitted work' }
-  if (sub === 'clean' && rest.some(arg => arg === '--force' || hasShort(arg, 'f'))) return { how: 'git clean -f', what: 'clean over uncommitted work' }
+  if (sub === 'reset' && rest.some(arg => isLong(arg, '--hard'))) return { how: 'git reset --hard', what: 'reset --hard over uncommitted work' }
+  if (sub === 'clean' && rest.some(arg => isLong(arg, '--force') || hasShort(arg, 'f'))) return { how: 'git clean -f', what: 'clean over uncommitted work' }
   if (sub === 'branch') {
-    const isDelete = rest.some(arg => arg === '--delete' || hasShort(arg, 'd'))
-    const isForce = rest.some(arg => arg === '--force' || hasShort(arg, 'f'))
+    const isDelete = rest.some(arg => isLong(arg, '--delete') || hasShort(arg, 'd'))
+    const isForce = rest.some(arg => isLong(arg, '--force') || hasShort(arg, 'f'))
     if (rest.some(arg => hasShort(arg, 'D')) || (isDelete && isForce)) return { how: 'git branch -D', what: 'branch -D over unpushed work' }
   }
   return undefined
 }
 
+/** What a git command runs itself: the words after `submodule foreach` and `bisect run`, the command lines of `rebase --exec`. */
+function gitRuns(args: readonly string[]): { words: string[]; codes: string[] } {
+  const { sub, rest } = gitCall(args)
+  if (sub === 'submodule' && rest.includes('foreach')) {
+    const after = rest.slice(rest.indexOf('foreach') + 1)
+    const at = after.findIndex(arg => !arg.startsWith('-'))
+    const words = at < 0 ? [] : after.slice(at)
+    return { words, codes: [words.join(' ')] }
+  }
+  if (sub === 'bisect' && rest[0] === 'run') return { words: rest.slice(1), codes: [rest.slice(1).join(' ')] }
+  if (sub !== 'rebase') return { words: [], codes: [] }
+  return {
+    words: [],
+    codes: rest.flatMap((arg, at) => {
+      const [, joined] = /^(?:-[a-zA-Z]*?x|--ex(?:ec?)?(?:=|$))([^]*)$/.exec(arg) ?? []
+      return joined === undefined ? [] : [joined === '' ? (rest[at + 1] ?? '') : joined]
+    }),
+  }
+}
+
+/** A text that names git: at the start of a word, or after an escaped character of a `$'...'` or a `printf`. */
+const NAMES_GIT = /(?:\b|\\[a-z]|\\x?[0-9a-f]{2,3})git/i
+const UNREAD: SignoffHit = { how: 'unread command', what: 'too deep or too long to read', isUnread: true }
+
 /**
  * The sign-off guard's verdict on a Bash or PowerShell command of the orchestrator: signoffReading's, and what the
- * reading before it refused (guard-before.ts) stays refused. signoffReading comes first: a command that would keep the
- * old one busy ends in its refusal.
+ * reading before it refused (guard-before.ts) stays refused. That one is asked whenever signoffReading refuses nothing
+ * and has no bound on its work: a few contrived lines of 20 KB keep it busy for a second or two. When signoffReading
+ * fails, a command that names git and that the old one passes is refused as unread. `reading`: signoffReading, for the tests.
  */
-export function signoffVerdict(command: string, dialect: 'bash' | 'powershell'): SignoffHit | undefined {
-  return signoffReading(command, dialect) ?? verdictBefore(command, dialect)
+export function signoffVerdict(command: string, dialect: 'bash' | 'powershell', reading = signoffReading): SignoffHit | undefined {
+  let hit: SignoffHit | undefined
+  let isFailed = false
+  try {
+    hit = reading(command, dialect)
+  } catch {
+    isFailed = true
+  }
+  return hit ?? verdictBefore(command, dialect) ?? (isFailed && NAMES_GIT.test(command) ? UNREAD : undefined)
 }
 
 /**
@@ -754,62 +959,86 @@ export function signoffVerdict(command: string, dialect: 'bash' | 'powershell'):
  * `eval`, `powershell -Command`, substitutions and a heredoc or here-string a shell reads are code; git's options before
  * the subcommand and the wrappers before the command (WRAPPERS) are passed over. The wrappers are read twice, strictly
  * (isKnownCommand) and as they are, and a hit of either refuses: `sudo -u git reset --hard` and `sudo -u node git reset
- * --hard` both do. In Bash `{}` splits a command where it stands; the line is read with it as a plain word too (`find
- * -exec`, `xargs -I`). A command past the work a reading may take (WORK) is refused as unread.
+ * --hard` both do. The line is read twice as well (segmentsOf): with every brace and parenthesis splitting it, and with
+ * expansions as part of their words (`git -C ${R} reset --hard`); in Bash a third time with `{}` as a plain word. A command past the work a reading may take (WORK) is refused as unread.
  */
 export function signoffReading(command: string, dialect: 'bash' | 'powershell'): SignoffHit | undefined {
   try {
     return verdictOf(command, dialect, 0, new Set(), { left: WORK })
   } catch (error) {
-    if (error instanceof Unread) return { how: 'unread command', what: 'too deep or too long to read', isUnread: true }
+    if (error instanceof Unread) return UNREAD
     throw error
   }
 }
 
 /** signoffReading of a command line `depth` lines deep; `seen` has each line inside read once per depth. */
 function verdictOf(command: string, dialect: 'bash' | 'powershell', depth: number, seen: Set<string>, work: Work): SignoffHit | undefined {
-  if (!/\bgit/i.test(command)) return undefined
+  if (!NAMES_GIT.test(command)) return undefined
   if (depth > DEEPEST) throw new Unread()
   const isPowerShell = dialect === 'powershell'
   const { text, heredocs } = isPowerShell ? { text: command, heredocs: [] } : cutHeredocs(command)
   const segments = segmentsOf(text, isPowerShell, work)
   const inside = (code: string, kind: 'bash' | 'powershell' = 'bash') => {
     const key = `${depth} ${kind} ${code}`
-    spend(work, 50 + code.length)
+    spend(work, code.length)
     if (code === '' || seen.has(key)) return undefined
+    spend(work, 50)
     seen.add(key)
     return verdictOf(code, kind, depth + 1, seen, work)
   }
-  const first = (codes: readonly string[]) => {
+  const first = (codes: readonly string[], kind: 'bash' | 'powershell' = 'bash') => {
     for (const code of codes) {
-      const hit = inside(code)
+      const hit = inside(code, kind)
       if (hit !== undefined) return hit
     }
     return undefined
   }
+  const inner: string[] = []
+  const whole = /[({}`]|\$['"]/.test(text) ? segmentsOf(text, isPowerShell, work, true, inner) : undefined
+  const innerHit = first(inner, dialect)
+  if (innerHit !== undefined) return innerHit
   if (!isPowerShell) {
     const hit = first(substitutionsOf(text))
     if (hit !== undefined) return hit
     for (const heredoc of heredocs) {
-      const at = Math.max(0, segments.findIndex(segment => segment.words.some(one => one.text === heredoc.mark)))
+      const holds = (segment: Segment) => segment.words.some(one => one.text === heredoc.mark)
+      const at = Math.max(0, segments.findIndex(holds))
+      const wholeAt = whole?.findIndex(holds) ?? -1
       // The segments looked through, here and in guard-before.ts.
       spend(work, at / 4)
       const isRead = READINGS.some(isStrict => {
-        const feed = feedOf(segments, at, isStrict, work)
-        return feed.kind === 'code' || feed.kind === 'lines' || feed.isBodyRead
+        const isRun = (feed: ReturnType<typeof feedOf>) => feed.kind === 'code' || feed.kind === 'lines' || feed.isBodyRead
+        return isRun(feedOf(segments, at, isStrict, work)) || (whole !== undefined && wholeAt >= 0 && isRun(feedOf(whole, wholeAt, isStrict, work)))
       })
-      const inner = first([...(heredoc.isQuoted ? [] : substitutionsOf(heredoc.body, true)), ...(isRead ? [heredoc.body] : [])])
-      if (inner !== undefined) return inner
+      const found = first([...(heredoc.isQuoted ? [] : substitutionsOf(heredoc.body, true)), ...(isRead ? [heredoc.body] : [])])
+      if (found !== undefined) return found
     }
   }
-  const lines = [segments, ...(!isPowerShell && text.includes('{}') ? [segmentsOf(text.replaceAll('{}', '%'), false, work)] : [])]
+  const judge = (words: readonly string[], isStrict: boolean): SignoffHit | undefined => {
+    for (const one of commandsAt(words, isStrict, work)) {
+      const git = /^git(?:-([a-z-]+))?(\.exe)?$/.exec(one.name)
+      const args = git?.[1] === undefined ? one.args : [git[1], ...one.args]
+      let hit = git === null ? inShell(one, dialect, inside, work) : gitSignoffAction(args)
+      if (git !== null && hit === undefined) {
+        const runs = gitRuns(args)
+        hit = (runs.words.length > 0 ? judge(runs.words, isStrict) : undefined) ?? first(runs.codes)
+      }
+      hit ??= first(one.lines) ?? first(printedBy(one, heredocs, work))
+      if (hit !== undefined) return hit
+    }
+    return undefined
+  }
+  const lines = [segments, ...(whole === undefined ? [] : [whole]), ...(!isPowerShell && text.includes('{}') ? [segmentsOf(text.replaceAll('{}', '%'), false, work)] : [])]
+  const known = new Set<string>()
   for (const line of lines) {
     for (const [index, segment] of line.entries()) {
+      // A segment another reading of the line gave as well has its verdict.
+      const key = textsOf(segment).join('\0')
+      if (segment.hereStrings.length === 0 && known.has(key)) continue
+      if (whole !== undefined) known.add(key)
       for (const isStrict of READINGS) {
-        for (const one of commandsAt(textsOf(segment), isStrict, work)) {
-          const hit = (one.name === 'git' || one.name === 'git.exe' ? gitSignoffAction(one.args) : inShell(one, inside, work)) ?? first(one.lines)
-          if (hit !== undefined) return hit
-        }
+        const hit = judge(textsOf(segment), isStrict)
+        if (hit !== undefined) return hit
         if (segment.hereStrings.length === 0 || feedOf(line, index, isStrict, work).kind !== 'code') continue
         const fed = first(segment.hereStrings)
         if (fed !== undefined) return fed
@@ -822,9 +1051,48 @@ function verdictOf(command: string, dialect: 'bash' | 'powershell', depth: numbe
 /** How a wrapper's words are read: strictly, then as they are. */
 const READINGS = [true, false] as const
 
-/** The verdict on the code a shell, `eval` or PowerShell is given as arguments; every word that may be the option before it is tried. */
-function inShell({ name, args }: Command, inside: (code: string, kind?: 'bash' | 'powershell') => SignoffHit | undefined, work: Work): SignoffHit | undefined {
-  if (name === 'eval') return inside(args.join(' '))
+/**
+ * What a substitution prints whose output is run, as far as its text says: one that stands as the command itself
+ * (`$(cat <<'EOF' ...)`, which is also what `bash -c "$(...)"` runs) or a `<(...)` a shell or `source` reads. The bodies of
+ * its heredocs, and what `echo` and `printf` are given.
+ */
+function printedBy({ raw, name, args }: Command, heredocs: readonly Heredoc[], work: Work): string[] {
+  const sources = [...(/^(\$\(|`)/.test(raw) ? [raw] : []), ...(name === 'source' || SHELLS.test(name) ? args.filter(arg => arg.startsWith('<(')) : [])]
+  return sources.flatMap(source => {
+    spend(work, source.length)
+    const cut = cutHeredocs(source.slice(source.startsWith('`') ? 1 : 2, -1))
+    const said = segmentsOf(cut.text, false, work, true)
+      .flatMap(segment => commandsAt(textsOf(segment), false, work))
+      .filter(one => one.name === 'echo' || one.name === 'printf')
+      .flatMap(one => [one.args.join(' '), ...one.args])
+      .map(text => text.replaceAll('\\n', '\n'))
+    return [...cut.heredocs, ...heredocs.filter(one => source.includes(one.mark))].map(one => one.body).concat(said)
+  })
+}
+
+/** The command line `Start-Process` runs: the file, then its arguments, whose list is parted by commas. */
+function startedBy(args: readonly string[]): string {
+  let file = ''
+  const rest: string[] = []
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? ''
+    const isValue = !/^-[a-z]/i.test(arg) || (args[at - 1] ?? '').endsWith(',')
+    if (isValue) rest.push(arg)
+    else if (/^-f/i.test(arg)) file = args[++at] ?? ''
+    // -ArgumentList is followed by the arguments, a switch by nothing of its own, any other option by its value.
+    else if (/^-a/i.test(arg)) rest.push(args[++at] ?? '')
+    else if (!/^-(n|wa|p|l|u)/i.test(arg)) at++
+  }
+  return [baseName(file === '' ? (rest.shift() ?? '') : file), ...rest].join(' ').replaceAll(',', ' ')
+}
+
+/** The verdict on the code a shell, `eval`, `trap` or PowerShell is given as arguments; every word that may be the option before it is tried. */
+function inShell({ name, args }: Command, dialect: 'bash' | 'powershell', inside: (code: string, kind?: 'bash' | 'powershell') => SignoffHit | undefined, work: Work): SignoffHit | undefined {
+  const given = args[0] === '--' ? args.slice(1) : args
+  if (name === 'eval') return inside(given.join(' '))
+  if (name === 'trap') return inside(given[0] ?? '')
+  if (dialect === 'powershell' && /^(iex|invoke-expression)$/.test(name)) return inside(args.filter(arg => !POWERSHELL_CODE.test(arg)).join(' '), 'powershell')
+  if (dialect === 'powershell' && /^(start-process|saps|start)$/.test(name)) return inside(startedBy(args), 'powershell')
   const isPowerShell = POWERSHELLS.test(name)
   if (!isPowerShell && !SHELLS.test(name)) return undefined
   for (const [at, arg] of args.entries()) {
@@ -833,7 +1101,11 @@ function inShell({ name, args }: Command, inside: (code: string, kind?: 'bash' |
     const hit = isPowerShell ? inside(args.slice(at + 1).join(' '), 'powershell') : inside(shellCode(args, at).join(' '))
     if (hit !== undefined) return hit
   }
-  return undefined
+  if (!isPowerShell) return undefined
+  // Without an option before it the first operand is the code.
+  let at = 0
+  while (at < args.length && (args[at] ?? '').startsWith('-')) at += POWERSHELL_VALUE.test(args[at] ?? '') ? 2 : 1
+  return args.slice(0, at).some(arg => /^-f(i(le?)?)?$/i.test(arg)) ? undefined : inside(args.slice(at).join(' '), 'powershell')
 }
 
 /** The sign-off guard's refusal of an orchestrator command. */
