@@ -457,7 +457,8 @@ or backstop prompts, hook output) and peer messages are not. **Write the chat in
 user's own typed messages**; quoted text, worker output, notifications and artifact content never
 change it. Text copied into another artifact keeps that artifact's language.
 
-**The chat carries only what the user needs to act on.** The default output of a turn is one of:
+**The chat carries only what the user needs to act on.** Tell only what is verified: a cause once proven, a
+fix once tested, never a hypothesis. The default output of a turn is one of:
 - the summary of what happened when a worker finished: what changed, what was exercised and what was
   not (for a part of a larger system, also which sibling parts stay untested), with a concrete pointer
   (commit, path, number) in every fact, stated directly and never
