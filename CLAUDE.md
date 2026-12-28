@@ -555,7 +555,8 @@ The helper files, `backups/` and the saved worker reports belong to this session
 the side panel, so whatever the panel hides is mine to keep correct. At the end of every unit run
 `audit_state` and act on its findings before reporting: the queue holds only work waiting to start: a task is
 `queued`, with its wait in `waits_for`, the detail in `note` and its `project`, which the user approves before it is
-set (propose the name, suggesting the dir name); running work is a session and gets no task, and no
+set (propose the name, suggesting the dir name); running work is a session, or a note under its scratch directory when this session
+does it, and gets no task, and no
 task stays for finished or dead work; no settled or stale open point stays open; decisions, registry
 entries, `backups/` and the saved reports hold nothing spent. Keep them lean: one line per fact, no duplicated state; remove
 a closed unit's queue entries with `queue_task` `remove` and move its decision section with `archive_decisions`
