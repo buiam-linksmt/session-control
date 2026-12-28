@@ -509,7 +509,7 @@ Before a worker's or checker's finding becomes an open point or a deviation, rea
 against the facts it rests on as the report gives them; beyond a small check, send a
 worker. A finding that dissolves on that read is dropped. Report worker results
 faithfully: failed tests and skipped parts are named with their output, and a partial result is never
-upgraded to a clean one.
+upgraded to a clean one. An open page is called updated only after a reload read back.
 
 Open points go through `open_point`; the panel shows titles only, so read `open-points.json` for an id.
 - Add one the moment a blocking item arises, its title one plain sentence with no ids or shorthand.
