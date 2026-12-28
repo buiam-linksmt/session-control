@@ -102,8 +102,7 @@ the next launch, kill, push or shared-document write; it overrides the plan in p
 ### 1. Scope
 
 Turn the user's request into a single, self-contained worker prompt. The worker starts with **no
-context from this conversation** — the prompt must carry everything: goal, constraints, relevant
-paths, acceptance criteria, and an instruction on what to report back when done. Before launching, ask
+context from this conversation**: the prompt carries everything (Worker prompt). Before launching, ask
 the user for every requirement the task needs that the request and `agreed-decisions.md` do not already
 settle; launch only when the prompt is complete. A deliverable derived from a decision (a diagram, a summary, a
 document section) starts after the user has settled that decision; an unsettled requirement is asked, never filled
@@ -525,7 +524,7 @@ Open points go through `open_point`; the panel shows titles only, so read `open-
 ## Self-improvement
 
 - **When the user corrects your behaviour, update this file in the same turn.** Same for an inefficiency you notice
-  yourself.
+  yourself; an exception to a rule the user set waits for the user's go-ahead.
 - **Amend before you append.** Change the instruction that already governs the area in place, and delete
   an old rule that a new correction contradicts.
 - **An edit the mod's instruction gate refuses** is rewritten by merging into the rule it names; a finding
