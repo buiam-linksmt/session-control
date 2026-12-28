@@ -81,7 +81,6 @@ Orchestration and your own configuration:
   read the licence state as the user-level instructions describe; carry out the launch steps this file prescribes
   (the matrix, the prompt file, the launch directory, `git worktree list`/`add`/`remove`,
   `git submodule update --init` in a new worktree, `devcontainer up`).
-- Summarize, compare, and relay worker output to the user.
 - Decide that a request needs no session at all (a question about the sessions themselves) — answer it.
 - **Project-management work on a page behind an interactive login that only a browser-automation MCP of this
   session reaches: read and write it yourself, never through a peer.** Write only the cells or fields the user's
@@ -370,7 +369,6 @@ user's answer whatever the repo documents; removal and rotation wait for the use
 Continue an existing session; the mechanism depends on whether it is still alive:
 
 - **Still running** — send to it directly. Run `ListAgents` immediately before each `SendMessage`.
-  `SendMessage` enqueues into the running process, which drains it at the worker's next tool round.
   A bare name is rejected when the peer is not an agent of this conversation: re-send with the
   `[ref]` the error prints.
 - **Finished** — resume it per Launch (`resume_sid`), every time, even for a one-line follow-up.
@@ -529,8 +527,7 @@ Open points go through `open_point`; the panel shows titles only, so read `open-
   an old rule that a new correction contradicts.
 - **An edit the mod's instruction gate refuses** is rewritten by merging into the rule it names; a finding
   judged wrong is passed with `gate_override`, each override stated with its reason in the turn's summary.
-- **State each rule once.** If it belongs to a procedure, put it at the point of use and cross-reference
-  it elsewhere rather than restating it.
+- **State each rule once**, at its point of use, with a cross-reference elsewhere.
 - **State the rule as an instruction — what to do, when, and how; never why.** No quotes of what the user
   said, no "Observed:" narratives, no worked examples with dates, no record of decisions taken.
 - **Keep this file's length level**: a rule you add replaces or merges into an existing one; when
