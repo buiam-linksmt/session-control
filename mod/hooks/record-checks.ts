@@ -3,6 +3,7 @@
 // Pure: no `$`, no I/O; register.tsx runs turnChecks when a turn closes. They read texts, so they are signs for a
 // reviewer, not proofs.
 
+import { lintReport } from './core'
 import { commandsOf, gitCall } from './guard'
 import type { RunCommand } from './guard'
 import { foldPath } from './gate'
@@ -14,7 +15,7 @@ import type { Seen } from './record'
 export type CheckPlaces = { orch: string; registry: string; configDir: string; temps: readonly string[]; home: string; isWindows: boolean }
 
 export type CheckHit = { rule: CheckRule; evidence: string }
-export type CheckRule = 'two-questions' | 'offer-ending' | 'direct-work' | 'helper-by-hand' | 'status-block' | 'launch-no-section' | 'many-own-commands'
+export type CheckRule = 'two-questions' | 'offer-ending' | 'direct-work' | 'helper-by-hand' | 'status-block' | 'launch-no-section' | 'many-own-commands' | 'report-check'
 
 /** The most shell commands a turn runs before many-own-commands counts it. */
 export const OWN_COMMANDS_MAX = 30
@@ -180,8 +181,8 @@ export function manyOwnCommands(seen: readonly Seen[]): string[] {
   return count > OWN_COMMANDS_MAX ? [`${count} shell commands in the turn`] : []
 }
 
-/** Every check over the lines of one finished turn. */
-export function turnChecks(seen: readonly Seen[], places: CheckPlaces): CheckHit[] {
+/** Every check over the lines of one finished turn; `unackedPeers` are the peers that have not acknowledged their task when it closes. */
+export function turnChecks(seen: readonly Seen[], places: CheckPlaces, unackedPeers: readonly string[] = []): CheckHit[] {
   const of = (rule: CheckRule, evidence: readonly string[]): CheckHit[] => evidence.map(one => ({ rule, evidence: one }))
   return [
     ...of('two-questions', twoQuestions(seen)),
@@ -191,5 +192,7 @@ export function turnChecks(seen: readonly Seen[], places: CheckPlaces): CheckHit
     ...of('status-block', statusBlock(seen)),
     ...of('launch-no-section', launchNoSection(seen)),
     ...of('many-own-commands', manyOwnCommands(seen)),
+    // The findings of the report check on classic.Stop, an event the engine may not hand to the mod.
+    ...of('report-check', lintReport(replyOf(seen), { unackedPeers })),
   ]
 }

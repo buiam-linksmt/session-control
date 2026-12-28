@@ -529,6 +529,39 @@ describe('status-block, launch-no-section, many-own-commands', () => {
   })
 })
 
+describe('report-check', () => {
+  const hits = (text: string, peers: string[] = []) => turnChecks(reply(text), PLACES, peers)
+  test('one hit per finding of the report check', () => {
+    expect(hits('The panel is not a log, but a board.')).toEqual([{ rule: 'report-check', evidence: 'contrastive phrasing ("not X, but Y" / "rather than")' }])
+    expect(hits('Built as decisions 3 and 4 say.')).toEqual([{ rule: 'report-check', evidence: 'decision numbers are shown to the user' }])
+    expect(hits('obsidian-manager updated the note.', ['obsidian-manager'])).toEqual([{ rule: 'report-check', evidence: 'obsidian-manager has not acknowledged, but the report says the task is done' }])
+  })
+  test('no hit on a clean reply, on a peer that acknowledged or on one told as unacknowledged', () => {
+    expect(hits('The commit is pushed.', ['obsidian-manager'])).toEqual([])
+    expect(hits('obsidian-manager updated the note.')).toEqual([])
+    expect(hits('The note obsidian-manager updated is unacknowledged.', ['obsidian-manager'])).toEqual([])
+  })
+  test('through the plugin: the closing turn records the hits, and a clean one none', { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    on('session.send', () => ({ isDelivered: true }) as never)
+    await startOrch($)
+    await say($, 'Update the note')
+    await $.session.send({ to: 'obsidian-manager', text: 'Update the note', origin: { kind: 'model' } } as never)
+    const answer = 'obsidian-manager updated the note, as decisions 3 and 4 say. It is not a draft, but the final text.'
+    expect(await end($, answer)).toEqual({ text: answer })
+    const checks = () => linesOf(world).filter(one => one.kind === 'check').map(one => `${one.rule}: ${one.evidence}`)
+    const found = [
+      'report-check: obsidian-manager has not acknowledged, but the report says the task is done',
+      'report-check: decision numbers are shown to the user',
+      'report-check: contrastive phrasing ("not X, but Y" / "rather than")',
+    ]
+    expect(checks()).toEqual(found)
+    await say($, 'Go on')
+    await end($, 'The commit is pushed.')
+    expect(checks()).toEqual(found)
+  })
+})
+
 describe('guard.ts: commandsOf', () => {
   const run = (command: string, dialect: 'bash' | 'powershell' = 'bash') => commandsOf(command, dialect).map(one => [one.name, ...one.args, ...one.dirs.map(dir => `@${dir}`)].join(' '))
   test('names, arguments and the cd in force', () => {

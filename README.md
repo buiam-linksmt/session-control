@@ -289,7 +289,7 @@ In the orchestrator directory's own session the mod appends what the main agent 
 - `unit_record` (`unit`, `since`, `max_chars`) reads the record and its rotated files back as text, oldest first.
 - `review_prompt` (`unit`, `since`) writes the unit's turns to `scratch/<unit>/unit-record.jsonl` and the prompt of an independent review, made from `mod/review-prompt.md`, to the runs directory. The prompt lists the unit's check hits (time, check, evidence) or says there is none. It answers the launch to make and launches nothing.
 - A finished worker's completion note and `read_result` show a resumed run's own cost beside the session's total (`run 3.12 USD, session 16.98 USD`).
-- When a turn closes, seven checks run over its lines: `two-questions`, `offer-ending`, `direct-work`, `helper-by-hand`, `status-block`, `launch-no-section`, `many-own-commands`. A hit is a sign for a reviewer; it refuses nothing and notifies nobody. `direct-work` leaves out a git command in a folder named `no-such-repo` under a system temp directory, where the sign-off guard is probed.
+- When a turn closes, eight checks run over its lines: `two-questions`, `offer-ending`, `direct-work`, `helper-by-hand`, `status-block`, `launch-no-section`, `many-own-commands`, `report-check` (the findings of the report check on the reply, for an engine that keeps the turn-end event from the mod). A hit is a sign for a reviewer; it refuses nothing and notifies nobody. `direct-work` leaves out a git command in a folder named `no-such-repo` under a system temp directory, where the sign-off guard is probed.
 
 ### Licence tools
 

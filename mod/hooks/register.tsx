@@ -2734,7 +2734,7 @@ async function closeTurn($: EngineInterface, turn: OpenTurn, nowMs: number): Pro
     traceError($, 'record.places', err)
     return undefined
   })
-  const hits = places === undefined ? [] : turnChecks(turn.seen, places)
+  const hits = places === undefined ? [] : turnChecks(turn.seen, places, unackedPeers(await read($, ledger)))
   if (hits.length > 0) await putRecord($, turn, nowMs, hits.map(hit => ({ kind: 'check', fields: checkFields(hit) })))
   const fields = turnFields(turn, recordUnits)
   recordUnits = fields.units
@@ -4255,6 +4255,15 @@ export const register: Register = (on, options) => {
   on('classic.PostCompact', async ($, e, next) => {
     isAfterCompact = true
     return next(e)
+  })
+  // The same from the engine's own event, for an engine that keeps the classic one from the mod. A precompute installs
+  // nothing, a skip leaves the conversation as it is, and an agent's compaction is not the main conversation's.
+  on('session.compact', async ($, e, next) => {
+    const done = await next(e)
+    if (e.trigger === 'precompute' || e.agentId !== undefined || done.skip !== undefined) return done
+    isAfterCompact = true
+    trace($, 'session.compact', { trigger: e.trigger })
+    return done
   })
 
   // A client that attaches (the desktop app showing the session) gets the toasts kept while none was.

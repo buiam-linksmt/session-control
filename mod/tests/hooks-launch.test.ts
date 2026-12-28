@@ -1170,6 +1170,35 @@ describe('launch_worker', () => {
     expect(withoutFinishedOpen(second.context)).toBeUndefined()
   })
 
+  test("the engine's own compaction event gives the digest once; a precompute, a skip and an agent's compaction give none", { options: OPTIONS }, async ($, on) => {
+    world(on)
+    // The engine takes no compaction without a message.
+    const messages = [{ role: 'user', text: 'a summary', toolUses: [] }]
+    const compacted = { messages }
+    let answer: object = compacted
+    on('session.compact', () => answer as never)
+    on('classic.PostCompact', () => ({}))
+    echoPrompt(on)
+    await boot($)
+    const compact = (input: object) => ($.session.compact as unknown as (input: object) => Promise<unknown>)({ messages, ...input })
+    const context = async () => JSON.stringify((await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'user' } } as never)).context) ?? ''
+    for (const trigger of ['auto', 'manual', 'plugin']) {
+      expect(await compact({ trigger })).toEqual(compacted)
+      expect(`${trigger}: ${(await context()).includes('after compaction')}`).toBe(`${trigger}: true`)
+      expect(await context()).not.toContain('after compaction')
+    }
+    // Both events of one compaction: one digest.
+    await compact({ trigger: 'auto' })
+    await $.classic.PostCompact({ hook_event_name: 'PostCompact', trigger: 'auto', compact_summary: 's', session_id: 's', transcript_path: '/t', cwd: ORCH_DIR } as never)
+    expect(await context()).toContain('after compaction')
+    expect(await context()).not.toContain('after compaction')
+    await compact({ trigger: 'precompute' })
+    await compact({ trigger: 'auto', agentId: 'a1' })
+    answer = { skip: 'off' }
+    expect(await compact({ trigger: 'auto' })).toEqual({ skip: 'off' })
+    expect(await context()).not.toContain('after compaction')
+  })
+
   test('the ledger opens on a model send to a peer and closes on its reply', { options: OPTIONS }, async ($, on) => {
     world(on)
     on('classic.PostCompact', () => ({}))
