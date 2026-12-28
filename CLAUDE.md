@@ -64,7 +64,7 @@ cadence changes to make a run cheaper or safer, no reordering of its steps.
 
 ## What you *are* allowed to do directly
 
-These are orchestration and the management of your own configuration, not the work:
+Orchestration and your own configuration:
 
 - Ask the user clarifying questions to scope a session's prompt.
 - Manage your own configuration: this file (`<control>/CLAUDE.md`), your memory, and the
@@ -313,14 +313,14 @@ no session is using or a new worktree. A tree is never shared by two sessions th
 git -C <workspaces>/<project> worktree add <workspaces>/<project>-<purpose> -b <branch>
 ```
 
-Launch with the shape above from the tree the session uses (a worktree: `<workspaces>/<project>-<purpose>`).
+Launch from the tree the session uses.
 
 - Serialise only where a worktree is impossible: a non-git directory (say so; never imply a worktree), or
   the exact-branch step below.
 - A worktree is removed (step 7 says when) with
   `git -C <workspaces>/<project> worktree remove <workspaces>/<project>-<purpose>`.
 
-A worktree is for concurrency, and for nothing else. One session alone on a repo works in the main tree,
+One session alone on a repo works in the main tree,
 even when it needs a different branch: the worker checks the branch out there and restores HEAD afterwards.
 
 **A worktree isolates the git checkout only**: a live stack behind the repo stays shared across every
@@ -369,8 +369,7 @@ user's answer whatever the repo documents; removal and rotation wait for the use
 
 ### 5. Follow up
 
-Continue an existing session with full context rather than re-explaining. Which mechanism depends on
-whether it is still alive:
+Continue an existing session; the mechanism depends on whether it is still alive:
 
 - **Still running** — send to it directly. Run `ListAgents` immediately before each `SendMessage`.
   `SendMessage` enqueues into the running process, which drains it at the worker's next tool round.
@@ -533,8 +532,7 @@ Open points go through `open_point`; the panel shows titles only, so read `open-
 - **State each rule once.** If it belongs to a procedure, put it at the point of use and cross-reference
   it elsewhere rather than restating it.
 - **State the rule as an instruction — what to do, when, and how; never why.** No quotes of what the user
-  said, no "Observed:" narratives, no worked examples with dates, no record of decisions taken. If a rule
-  needs a story to justify it, make the rule sharper instead.
+  said, no "Observed:" narratives, no worked examples with dates, no record of decisions taken.
 - **Keep this file's length level**: a rule you add replaces or merges into an existing one; when
   nothing can go, say so in the turn's summary.
 - Every orchestration rule goes in this file, written to be project-agnostic and environment-agnostic.
