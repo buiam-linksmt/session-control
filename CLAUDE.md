@@ -169,7 +169,7 @@ you could not reach it.
   decision (`section` is the unit, `id` a slug unique across the file such as `<unit>-<n>`, `text` one
   line; mark a decision of mine the user has not seen in its text), before launching the
   worker, and pass the section in the prompt. A later change by the user is recorded in the same turn.
-- *Check.* When the worker finishes, launch an independent read-only checker (Sonnet's row, effort high, cwd the
+- *Check.* When the worker or an in-session build finishes, launch an independent read-only checker (Sonnet's row, effort high, cwd the
   target repo, no live systems, no locks, no working-tree changes) in the same turn, without asking. It
   reads the section and the pushed result (the branch diff against its base, the commit messages) plus any
   output the worker names, and returns one row per decision: complied / deviated / not verifiable, with
