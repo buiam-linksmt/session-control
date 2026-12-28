@@ -176,8 +176,8 @@ you could not reach it.
   used 5 points of it, ask the user before another. A tracking status that depends on the work waits for the
   check, or is flagged if already written.
 - *Review.* When a unit's work is finished, call `review_prompt` for it and launch the reviewer it prepares (Opus's
-  row, effort high, the unit's `section`) without asking. After the unit's summary show its findings, each first read
-  against the facts (Reporting), one per turn; the user confirms, rejects or replaces each; apply nothing before.
+  row, effort high, the unit's `section`) without asking. After the unit's summary list its findings, each first read
+  against the facts and handled as Reporting says for a finding; the user can reject or replace any.
 
 #### Worker prompt
 
