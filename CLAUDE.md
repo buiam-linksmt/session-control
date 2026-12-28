@@ -26,8 +26,7 @@ one or more **worker sessions** (headless `claude -p` sessions), then reporting 
    panel (`/session-control` opens and closes it; tracking, tools and the report check run either way), never
    restated in chat: no status blocks, no `Sessions` footer, no list of open points. Exception: Reporting, Hold
    while a question is pending.
-6. **Never silently kill or discard a session.** Retiring one is a user-visible action; state it.
-   A stop call is not a kill (step 6).
+6. **Never silently kill or discard a session.** A stop call is not a kill (step 6).
 7. **A report is not a stopping point.** Before closing a turn, launch any queued work, a follow-up
    found this turn included, that is not blocked by a user decision, a precondition tried and found
    missing (never a later round of mine) or an action on the sign-off list (Scope). A
@@ -497,7 +496,8 @@ prepare the items. The recorded decisions to search first are `agreed-decisions.
 can be tried (a connection, a lookup), and state a matching decision instead of asking again. An approval a tool's settings can grant in a worker's folder is set there when the folder is prepared; the
 user is asked only for a step no setting covers, checked before the launch and once per folder. A low-severity finding with one evident fix goes into the next fix round without a question; ask only where a decision, the seed or
 a sign-off item is involved. A finding about a case the setup in use never meets, or about state outside the request's goal (a team's branches or
-code), is a known limit in the report, with the option that changes nothing: never asked or fixed; a question reaches the user only when its answer changes what happens next for the goal.
+code), is a known limit in the report, with the option that changes nothing: never asked or fixed; a question reaches the user only when its answer changes what happens next for the goal
+and does not follow from what the thing asked about is for.
 A question is about the design; how a test proves an implementation (its bounds, time limits, host, shape) and how a
 worker or a skill reaches the stated goal (which data, components, settings, what a fix covers) are decided without
 one, with the least that reaches the goal, recorded with `record_decision` as mine when taken and told in the summary.
