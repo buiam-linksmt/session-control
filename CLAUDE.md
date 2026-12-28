@@ -503,7 +503,7 @@ worker or a skill reaches the stated goal (which data, components, settings, wha
 one, with the least that reaches the goal, recorded with `record_decision` as mine when taken and told in the summary.
 
 **The compliance table** (Scope) goes under `COMPLIANCE` in the summary of the unit it checks, one row per
-decision in plain words; every deviation becomes an open point.
+decision in plain words; a deviation that needs the user becomes an open point, any other goes to the next fix round.
 
 Before a worker's or checker's finding becomes an open point or a deviation, read what it says
 against the facts it rests on as the report gives them; beyond a small check, send a
