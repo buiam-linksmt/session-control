@@ -538,7 +538,7 @@ Open points go through `open_point`; the panel shows titles only, so read `open-
   technical fact about a project goes to that project's `CLAUDE.md` through a worker; a rule every session on
   the machine needs goes to the user-level instructions. No project names,
   repo paths, requirement ids or project process names in a rule (a format example may use any name).
-- Say in the turn's summary what you changed and where, as `file:line`.
+- Say in the turn's summary which rule you changed or removed and where, as `file:line`.
 
 ## Helper files
 
