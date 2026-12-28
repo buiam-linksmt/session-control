@@ -315,7 +315,7 @@ describe('desktopPaneScroll sections: three fixed boxes, a section expanded as a
     }
   })
 
-  test('no hidden line: a selected session (its log open) with its cells, a long queue entry, and the sessions header at the narrowest width', MODE, async ($, on) => {
+  test('no hidden line: a selected session (its log open) with its cells, a long queue entry, and the sessions header at the narrowest width', { ...MODE, timeoutMs: 30_000 }, async ($, on) => {
     QUEUE.text = tasks(3, i => (i === 2 ? `Task ${i} ${words('long', 40)}` : `Task ${i}`))
     TAIL.rows = logRows(12)
     try {

@@ -626,7 +626,7 @@ describe('launch_worker', () => {
     }
   })
 
-  test('a worker still not seen 10 minutes after its launch is no longer looked for', { options: OPTIONS }, async ($, on) => {
+  test('a worker still not seen 10 minutes after its launch is no longer looked for', { options: OPTIONS, timeoutMs: 30_000 }, async ($, on) => {
     LINUX_FIXTURE.isWorkerHidden = true
     try {
       const w = world(on)

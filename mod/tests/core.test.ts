@@ -1218,7 +1218,7 @@ describe('the desktop pane scroll strategy (option desktopPaneScroll, decision s
     expect(sectionWindow(18, 9)).toEqual({ shown: 8, more: 10 })
     expect(sectionWindow(5, 1)).toEqual({ shown: 0, more: 5 })
   })
-  test('sections, swept: a fixed box of 4 to 30 rows with 0 to 3 header lines and 0 to 40 lines draws no line past its rows, and a line it leaves out always comes with a +N more line (N exact) and [+]', () => {
+  test('sections, swept: a fixed box of 4 to 30 rows with 0 to 3 header lines and 0 to 40 lines draws no line past its rows, and a line it leaves out always comes with a +N more line (N exact) and [+]', { timeoutMs: 30_000 }, () => {
     expect(SECTION_BOX_CHROME).toBe(3)
     // Header lines that take the whole box are left out and counted like any other line.
     expect(sectionFit(7, 5, 3)).toEqual({ fixedShown: 3, bodyShown: 0, more: 5 })

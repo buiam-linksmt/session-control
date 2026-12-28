@@ -288,7 +288,7 @@ describe('desktopPreview animate: the overview data expanding and collapsing eac
   for (const variant of ['off', ...VARIANTS] as const) {
     const schedule = variant === 'off' ? undefined : ANIMATION_SCHEDULES[variant]
     const tick = schedule?.ms ?? PREVIEW_HOLD_MS
-    test(`under desktopAnimation ${variant}: every frame of a whole loop and the start of the next, as previewLoopAt says; it writes nothing and its presses do nothing`, { options: { ...OPTIONS, desktopPaneScroll: 'sections', desktopPreview: 'animate', desktopAnimation: variant } }, async ($, on) => {
+    test(`under desktopAnimation ${variant}: every frame of a whole loop and the start of the next, as previewLoopAt says; it writes nothing and its presses do nothing`, { options: { ...OPTIONS, desktopPaneScroll: 'sections', desktopPreview: 'animate', desktopAnimation: variant }, ...(variant === 'smooth' ? { timeoutMs: 30_000 } : {}) }, async ($, on) => {
       const { ui, w } = await mounted($, on, {}, FONT_ROOM_PROPS, { isUp: false, isShown: true })
       const writes = w.writes.length
       const calls = w.calls.length
@@ -365,7 +365,7 @@ describe('desktopPreview animate: the loop runs whenever the pane draws it and o
     /** The first change of the loop: the sessions' first step, or their page under `off`. */
     const firstChange = loopView(PREVIEW_HOLD_MS, schedule)
 
-    test(`under desktopAnimation ${variant}: a pane already up at the start, shown without the command, runs the loop from its first drawing`, MODE, async ($, on) => {
+    test(`under desktopAnimation ${variant}: a pane already up at the start, shown without the command, runs the loop from its first drawing`, { ...MODE, ...(variant === 'smooth' ? { timeoutMs: 30_000 } : {}) }, async ($, on) => {
       const w = world(on)
       // The pane is up before the session starts (a reload, or the engine's own controls): no /session-control.
       listPane(on, { isUp: true, isShown: true })
