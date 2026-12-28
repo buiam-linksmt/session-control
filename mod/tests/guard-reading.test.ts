@@ -57,6 +57,21 @@ const OPTIONS: readonly [wrapper: string, operands: string, short: string, long:
   ['busybox', '', '', ''],
 ]
 
+describe('guard.ts: three readings the fifth check found untested', () => {
+  test('a word in $"..." is the word it holds', () => {
+    refuses(['git $"reset" --hard', 'git reset $"--hard"', '$"git" reset --hard'])
+    passes(['git $"status"', 'echo $"git reset --hard"'])
+  })
+  test('a # after ; | or ( inside $(...) starts a comment, so a ) in it closes nothing', () => {
+    refuses(['git -C $(ls;# )\n) reset --hard', 'git -C $(ls|# )\ncat) reset --hard', 'git -C $(# )\nls) reset --hard'])
+  })
+  test('one letter after the dashes is enough for a shortened option; the dashes alone are none', () => {
+    refuses(['git reset --h', 'git reset --ha', 'git reset --har'])
+    refuses(['git clean --f', 'git clean --fo'], 'git clean -f')
+    passes(['git reset --', 'git clean --', 'git reset --soft', 'git clean --dry-run'])
+  })
+})
+
 describe('guard.ts: the options of each wrapper', () => {
   test('every option that takes a value, as the next word, joined and with =: the command behind it is found, and a word after another command is none', () => {
     for (const [wrapper, operands, short, long, value = 'x'] of OPTIONS) {

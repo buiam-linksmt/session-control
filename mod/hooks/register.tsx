@@ -133,10 +133,12 @@ import {
   toolFields,
   turnFields,
   unitRecordText,
+  unitHits,
   unitTurns,
 } from './record'
 import type { CallOutcome, LineKind, LiveTurn, RecordLine, Seen } from './record'
 import { turnChecks } from './record-checks'
+import { agentAnswered, agentNotified, agentResumed, agentRowText, agentStarted, agentsAfterTurn, shownAgents } from './agents'
 import type { CheckPlaces } from './record-checks'
 import { findSecrets, secretScanLine, tallyFromAnswer, tallyOf } from './secrets'
 import { hasSignoffBlock, isSkillTest, promptLint, signoffLint } from './lint'
@@ -359,6 +361,8 @@ const REPORT_TAIL: TailShape = { lines: 400, width: 400_000 }
 
 const snapshot = atom({ plugin: 'session-control', key: 'snapshot' } as const, null)
 const pendingNotes = atom({ plugin: 'session-control', key: 'pendingNotes' } as const, [])
+/** The in-session agents (agents.ts). */
+const agents = atom({ plugin: 'session-control', key: 'agents' } as const, [])
 const pendingNotices = atom({ plugin: 'session-control', key: 'pendingNotices' } as const, [])
 const driftBand = atom({ plugin: 'session-control', key: 'drift' } as const, null)
 const ledger = atom({ plugin: 'session-control', key: 'ledger' } as const, [])
@@ -2820,6 +2824,7 @@ async function reviewPrompt($: EngineInterface, input: Record<string, unknown>):
     memory_dir: places.memoryDir,
     registry: await registryPath($),
     scratch_dir: `${scratch}/review`,
+    check_hits: unitHits(read.lines, { ...read.asked, unit }),
   })
   if ('unfilled' in filled) return { deny: `${PLUGIN}: ${templatePath} holds placeholders without a value (${filled.unfilled.join(', ')}); nothing was written` }
   const stamp = new Date(await $.clock.now()).toISOString().replace(/[-:T]/g, '').slice(0, 14)
@@ -3507,7 +3512,7 @@ async function listSessions($: EngineInterface, includeFinished: boolean) {
   const reg = await registryAndFacts($)
   if ('deny' in reg) return reg
   const nowSec = Math.floor((await $.clock.now()) / 1000)
-  return { result: listSessionsText(buildRows(reg.entries, reg.facts, nowSec), reg.entries, reg.facts, nowSec, includeFinished) }
+  return { result: listSessionsText(buildRows(reg.entries, reg.facts, nowSec), reg.entries, reg.facts, nowSec, includeFinished, shownAgents(await read($, agents)).map(agentRowText)) }
 }
 
 /** read_result: the result file, its error file and, for the chatter fallback, the transcript. */
@@ -3608,7 +3613,7 @@ async function panelSnapshot($: EngineInterface, asked: unknown) {
   const workspace = full === undefined ? undefined : await readWorkspace($, full.queueText)
   const [snap, queue, list, sel, view, pointSel, exp, group] = await Promise.all([read($, snapshot), read($, queued), read($, points), read($, selected), read($, watch), read($, selectedPoint), read($, expanded), read($, expandedGroup)])
   const log = sel !== null && view !== null ? { title: view.title, lines: view.lines } : null
-  return { result: panelSnapshotText({ snap, queue, points: list, selectedPoint: pointSel, expandedGroup: group, log, expanded: log === null ? exp : null, nowMs: await $.clock.now(), ...(polledAt === undefined ? {} : { polledAt }), ...(full === undefined ? {} : { full: { ...full, ...(workspace === undefined ? {} : { workspace }) } }) }) }
+  return { result: panelSnapshotText({ snap, queue, points: list, agents: shownAgents(await read($, agents)).map(agentRowText), selectedPoint: pointSel, expandedGroup: group, log, expanded: log === null ? exp : null, nowMs: await $.clock.now(), ...(polledAt === undefined ? {} : { polledAt }), ...(full === undefined ? {} : { full: { ...full, ...(workspace === undefined ? {} : { workspace }) } }) }) }
 }
 
 /**
@@ -4297,6 +4302,8 @@ export const register: Register = (on, options) => {
       const resultFile = told.taskId === undefined ? undefined : launchTasks.get(told.taskId)
       if (told.taskId !== undefined) launchTasks.delete(told.taskId)
       const notice: TaskNotice = { ...(told.status === undefined ? {} : { status: told.status }), ...(resultFile === undefined ? {} : { resultFile }) }
+      const { taskId } = told
+      if (taskId !== undefined && (await read($, agents)).some(row => row.id === taskId)) await update($, agents, rows => agentNotified(rows, taskId, e.text))
       if (resultFile !== undefined && told.status !== undefined) keptStatuses.set(resultFile, told.status)
       const startedAt = await $.clock.now()
       const isInTime = await promptHarvest($, notice)
@@ -4364,9 +4371,32 @@ export const register: Register = (on, options) => {
     return recordedCall($, plain(e), () => next(e))
   })
 
+  // The in-session agents' rows (agents.ts): the main loop's Agent calls, and a message that sets an agent going again.
+  on('tool.call', { tool: /^(Agent|Task|SendMessage)$/ }, async ($, e, next) => {
+    if (!isActive || e.agentId !== undefined || next.origin.plugin !== 'engine') return next(e)
+    const input = plain(e)
+    if (input.tool === 'SendMessage') {
+      const sent = await next(e)
+      const to = String(input.to ?? '')
+      if (sent.deny === undefined && sent.isError !== true && (await read($, agents)).some(row => row.id === to || row.name === to)) await update($, agents, rows => agentResumed(rows, to))
+      return sent
+    }
+    const callId = String(input.tool_use_id ?? input.description)
+    await update($, agents, rows => agentStarted(rows, callId, input))
+    try {
+      const answer = await next(e)
+      await update($, agents, rows => agentAnswered(rows, callId, answer))
+      return answer
+    } catch (err) {
+      await update($, agents, rows => agentAnswered(rows, callId, {}))
+      throw err
+    }
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     if (isRecordOn() && e.agentId === undefined) await recordEnd($, e.answer)
+    if (isActive && e.agentId === undefined && (await read($, agents)).some(row => row.state === 'returned')) await update($, agents, agentsAfterTurn)
     return done
   }).catch(($, e, next) => next(e))
 
@@ -4668,6 +4698,7 @@ export const register: Register = (on, options) => {
       read($, logPage),
       read($, expandedGroup),
     ])
+    const agentRows: string[] = preview === undefined ? shownAgents(await read($, agents)).map(agentRowText) : []
     const [view, sel, queue, list, back, pointSel, offs, activeTab, expandedState, nowSec, isLogPageState, groupOpen] =
       preview === undefined
         ? live
@@ -5162,7 +5193,9 @@ export const register: Register = (on, options) => {
     }
     // The rows of each list from the part of it a view draws (capped, or every item for the even view's overflow test).
     type Shown<T> = { shown: T[]; more: number }
-    const sessionRowsOf = (sessionsShown: Shown<(typeof snap.rows)[number]>): PRow[] => snap.rows.length === 0 ? [{ text: 'No workers in the registry.', dim: true }] : [...sessionsShown.shown.flatMap((row, rowIndex) => {
+    // The in-session agents first, a line each: they are few, and a long list of workers would push them out of the box.
+    const agentLines: PRow[] = agentRows.map(text => (isDesktop ? { text } : { text: `  ${text.length > width - 2 ? `${text.slice(0, width - 3)}\u2026` : text}` }))
+    const sessionRowsOf = (sessionsShown: Shown<(typeof snap.rows)[number]>): PRow[] => snap.rows.length === 0 ? [...agentLines, { text: 'No workers in the registry.', dim: true }] : [...agentLines, ...sessionsShown.shown.flatMap((row, rowIndex) => {
       const sid = row.sid
       const isSelected = sid !== undefined && sid === sel
       const color = row.status === 'dead' || row.status === 'orphan' ? ('warning' as const) : undefined

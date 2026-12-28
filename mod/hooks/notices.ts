@@ -5,7 +5,7 @@
 // $.store so a reload of the mod fires nothing again. Nothing here reads, writes, probes or runs a process.
 
 import type { SessionEntry, SessionOutcome } from '../types'
-import { formatAge, orphanProcs, rowStatus, taskNamer } from './core'
+import { formatAge, isGeneratedName, orphanProcs, rowStatus, taskNamer } from './core'
 import type { ProcFact, ProcFacts } from './core'
 import { STALE_KEPT_SEC, auditFindings, gitFindings, lastActiveSec, namesSession, oldestChangeMs } from './audit'
 import type { Finding, GitState } from './audit'
@@ -191,15 +191,23 @@ export function moreLine(count: number): string {
 
 const MORE_LINE = /^session-control notice: more: (\d+) further notices? not shown; /
 
+const REPO_LINE = `${NOTICE_PREFIX} repo-state: `
+
 /**
- * The notice lines waiting for the next prompt with `lines` added: at most PENDING_NOTICES_MAX lines. Past the cap the
+ * The notice lines waiting for the next prompt with `lines` added, an identical line once (an hourly notice told again
+ * and again while no prompt came) and of repo-state, whose text holds an age, only the newest: at most PENDING_NOTICES_MAX lines. Past the cap the
  * first lines stay and the newer ones are counted: the last line (moreLine) says how many were not shown, so nothing
  * is dropped silently, and a later addition adds to that count.
  */
 export function pendingWith(list: readonly string[], lines: readonly string[]): string[] {
   const found = MORE_LINE.exec(list[list.length - 1] ?? '')
   const dropped = found === null ? 0 : Number(found[1])
-  const all = [...(found === null ? list : list.slice(0, -1)), ...lines]
+  const all: string[] = []
+  for (const line of [...(found === null ? list : list.slice(0, -1)), ...lines]) {
+    const at = all.findIndex(one => one === line || (line.startsWith(REPO_LINE) && one.startsWith(REPO_LINE)))
+    if (at < 0) all.push(line)
+    else all[at] = line
+  }
   if (dropped === 0 && all.length <= PENDING_NOTICES_MAX) return all
   const room = PENDING_NOTICES_MAX - 1
   return [...all.slice(0, room), moreLine(dropped + Math.max(0, all.length - room))]
@@ -386,7 +394,9 @@ export function stallStep(state: NoticeState, entries: readonly SessionEntry[], 
 /**
  * The notices of one harvested completion: each queued task whose waits_for names the session (its full id, its
  * first 8 characters or its session name) gets queue-ready, once per task and run (`<task id> <session id>:<pid>`); a
- * session launched with a decisions `section` that finished clean gets compliance-due, once per session.
+ * session launched with a decisions `section` that finished clean gets compliance-due, once per session, unless it has a
+ * generated name (isGeneratedName): a session that builds is named after its folder and resumed, while a checker, a
+ * verifier or a reviewer is a one-off session the launch names itself, and its exit owes no check.
  */
 export function harvestNotices(state: NoticeState, entry: SessionEntry, outcome: SessionOutcome, queueText: string | undefined): Notice[] {
   const notices: Notice[] = []
@@ -400,7 +410,7 @@ export function harvestNotices(state: NoticeState, entry: SessionEntry, outcome:
     notices.push({ kind: 'queue-ready', message: `queued task ${oneLine(task.id || '(no id)', 60)} waited for ${sessionLabel(entry)}, which finished`, fields: { task: task.id, session_id: sid } })
   }
   const section = str(entry.section)
-  if (outcome.kind === 'clean' && section !== '' && !state.compliance.includes(sid)) {
+  if (outcome.kind === 'clean' && section !== '' && !isGeneratedName(str(entry.name)) && !state.compliance.includes(sid)) {
     state.compliance.push(sid)
     notices.push({ kind: 'compliance-due', message: `compliance check due for section ${oneLine(section, 120)} (session ${sessionLabel(entry)})`, fields: { session_id: sid } })
   }

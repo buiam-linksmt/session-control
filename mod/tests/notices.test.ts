@@ -270,7 +270,7 @@ const UNIT_ENTRY = {
   title: 'unit worker',
   pid: 4300,
   session_id: SID_UNIT,
-  name: 'w-unit-worker-261011090000',
+  name: 'unit-worker',
   config_dir: `${HOME}/.claude`,
   cwd: '/w/work',
   model: 'haiku',
@@ -287,7 +287,7 @@ describe('harvest: queue-ready, compliance-due and unit-complete', () => {
     seed(world, {
       entries: [UNIT_ENTRY],
       queue: [
-        { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'w-unit-worker-261011090000 to finish' },
+        { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'unit-worker to finish' },
         { id: 'q-id8', status: 'queued', title: 'By id', waits_for: `session ${SID_UNIT.slice(0, 8)}` },
         { id: 'q-licence', status: 'queued', title: 'Waits on licence', waits_for: 'licence headroom 40%' },
         { id: 'q-done', status: 'done', title: 'Done before', waits_for: SID_UNIT },
@@ -299,17 +299,17 @@ describe('harvest: queue-ready, compliance-due and unit-complete', () => {
     await start($)
     expect(world.toasts).toEqual([
       'Session finished \u00B7 unit worker: clean: Implemented the parser, 14 tests pass, committed as feat(parser): add registry reader.',
-      'Queued task ready \u00B7 queued task q-next waited for w-unit-worker-261011090000, which finished',
-      'Queued task ready \u00B7 queued task q-id8 waited for w-unit-worker-261011090000, which finished',
-      'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session w-unit-worker-261011090000)',
+      'Queued task ready \u00B7 queued task q-next waited for unit-worker, which finished',
+      'Queued task ready \u00B7 queued task q-id8 waited for unit-worker, which finished',
+      'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session unit-worker)',
     ])
     // The task notification carries the completion and, after it, the notices, one line each.
     const sent = (await $.prompt.submit({ text: 'notification', wait: false, origin: { kind: 'task-notification' } } as never)) as { context?: readonly unknown[] }
     expect(String(sent.context?.[0])).toStartWith('session-control completions: unit worker: clean: ')
     expect(noticeLines(sent)).toEqual([
-      'session-control notice: queue-ready: queued task q-next waited for w-unit-worker-261011090000, which finished',
-      'session-control notice: queue-ready: queued task q-id8 waited for w-unit-worker-261011090000, which finished',
-      'session-control notice: compliance-due: compliance check due for section Unit X (user, 2026-10-11) (session w-unit-worker-261011090000)',
+      'session-control notice: queue-ready: queued task q-next waited for unit-worker, which finished',
+      'session-control notice: queue-ready: queued task q-id8 waited for unit-worker, which finished',
+      'session-control notice: compliance-due: compliance check due for section Unit X (user, 2026-10-11) (session unit-worker)',
     ])
     await poll(world, 30)
     expect(told().length).toBe(3)
@@ -343,17 +343,33 @@ describe('harvest: queue-ready, compliance-due and unit-complete', () => {
   })
 })
 
+describe('compliance-due: owed by a session that builds, never by a one-off check', () => {
+  const due = (name: string | undefined) => harvestNotices(freshNoticeState(), { ...UNIT_ENTRY, name } as never, { kind: 'clean', summary: 'done' }, undefined).map(one => one.kind)
+  test('a session named after its folder, or without a name, owes it; one under a generated name does not', () => {
+    for (const name of ['lisa-workspace', 'ai-process-transformation-2', 'w-tools', undefined]) expect(due(name)).toEqual(['compliance-due'])
+    for (const name of ['w-compliance-check-the-sel-261227140022', 'w-review-of-the-unit-self-261227135545', 'w-narrow-check-of-the-last-261227184654']) expect(due(name)).toEqual([])
+  })
+  test("through the poll: a checker's clean exit with the unit's section tells no compliance check", { options: OPTIONS }, async ($, on) => {
+    const world = mockWorld(on)
+    storeOf(on)
+    seed(world, { entries: [{ ...UNIT_ENTRY, name: 'w-independent-check-of-the-261227182722' }], queue: [] })
+    world.files.set(`${RUNS}/unit.json`, RESULTS.clean)
+    await start($)
+    expect(noticeToasts(world)).toEqual(['Queue empty \u00B7 queue empty: run audit_state and report'])
+  })
+})
+
 describe('toast order on a surface other than the terminal (decision mod-28)', () => {
   const COMPLETION = 'Session finished \u00B7 unit worker: clean: Implemented the parser, 14 tests pass, committed as feat(parser): add registry reader.'
   const READY = [
-    'Queued task ready \u00B7 queued task q-next waited for w-unit-worker-261011090000, which finished',
-    'Queued task ready \u00B7 queued task q-id8 waited for w-unit-worker-261011090000, which finished',
+    'Queued task ready \u00B7 queued task q-next waited for unit-worker, which finished',
+    'Queued task ready \u00B7 queued task q-id8 waited for unit-worker, which finished',
   ]
-  const DUE = 'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session w-unit-worker-261011090000)'
+  const DUE = 'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session unit-worker)'
   // The hourly reminder of the poll's first tick (its tasks wait on a session that finished): raised during the hold, held after the others.
   const HOUSEKEEPING = 'Housekeeping due \u00B7 2 queue tasks look stale (q-next, q-id8): run audit_state'
   const QUEUE = [
-    { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'w-unit-worker-261011090000 to finish' },
+    { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'unit-worker to finish' },
     { id: 'q-id8', status: 'queued', title: 'By id', waits_for: `session ${SID_UNIT.slice(0, 8)}` },
   ]
   /** The surfaces the session draws on, as $.session.surfaces answers them. */
@@ -403,7 +419,7 @@ describe('toast order on a surface other than the terminal (decision mod-28)', (
     storeOf(on)
     echoPrompt(on)
     drawsOn(on, ['desktop'])
-    const more = (id: string) => ({ id, status: 'queued', title: `More ${id}`, waits_for: 'w-unit-worker-261011090000 to finish' })
+    const more = (id: string) => ({ id, status: 'queued', title: `More ${id}`, waits_for: 'unit-worker to finish' })
     const second = { ...UNIT_ENTRY, title: 'second worker', pid: 4301, session_id: SID_FREE, name: 'w-second-worker-261011090000', section: undefined, result_file: `${RUNS}/second.json` }
     const third = { ...UNIT_ENTRY, title: 'third worker', pid: 4302, session_id: SID_KEPT, name: 'w-third-worker-261011090000', section: undefined, result_file: `${RUNS}/third.json` }
     const live = seedLiveWorker(world, SID_LIVE)
@@ -411,7 +427,7 @@ describe('toast order on a surface other than the terminal (decision mod-28)', (
     for (const file of ['unit', 'second', 'third', 'live']) world.files.set(`${RUNS}/${file}.json`, RESULTS.clean)
     await start($)
     const finished = (who: string) => COMPLETION.replace('unit worker', who)
-    const thirdReady = 'Queued task ready \u00B7 queued task q-third waited for w-unit-worker-261011090000, which finished'
+    const thirdReady = 'Queued task ready \u00B7 queued task q-third waited for unit-worker, which finished'
     // The first harvest: its completion shows; three of its five notices (the source's cap) wait with the next two
     // completions, the other two go to the summary.
     expect(world.toasts).toEqual([COMPLETION])
@@ -432,8 +448,8 @@ describe('toast order on a surface other than the terminal (decision mod-28)', (
     expect(world.toasts).not.toContain(thirdReady)
     // The folded notices still reach the model: every line rides on the next prompt.
     const lines = noticeLines(await userPrompt($))
-    expect(lines).toContain('session-control notice: queue-ready: queued task q-third waited for w-unit-worker-261011090000, which finished')
-    expect(lines).toContain('session-control notice: queue-ready: queued task q-fourth waited for w-unit-worker-261011090000, which finished')
+    expect(lines).toContain('session-control notice: queue-ready: queued task q-third waited for unit-worker, which finished')
+    expect(lines).toContain('session-control notice: queue-ready: queued task q-fourth waited for unit-worker, which finished')
     expect(lines.some(line => line.startsWith('session-control notice: retire-due: '))).toBe(true)
   })
 
@@ -451,14 +467,14 @@ describe('toast order on a surface other than the terminal (decision mod-28)', (
 describe('toasts while no surface is attached (decision mod-28)', () => {
   const COMPLETION = 'Session finished \u00B7 unit worker: clean: Implemented the parser, 14 tests pass, committed as feat(parser): add registry reader.'
   const READY = [
-    'Queued task ready \u00B7 queued task q-next waited for w-unit-worker-261011090000, which finished',
-    'Queued task ready \u00B7 queued task q-id8 waited for w-unit-worker-261011090000, which finished',
+    'Queued task ready \u00B7 queued task q-next waited for unit-worker, which finished',
+    'Queued task ready \u00B7 queued task q-id8 waited for unit-worker, which finished',
   ]
-  const DUE = 'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session w-unit-worker-261011090000)'
+  const DUE = 'Compliance check due \u00B7 compliance check due for section Unit X (user, 2026-10-11) (session unit-worker)'
   // The hourly reminder of the poll's first tick (5 s after the start).
   const HOUSEKEEPING = 'Housekeeping due \u00B7 2 queue tasks look stale (q-next, q-id8): run audit_state'
   const QUEUE = [
-    { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'w-unit-worker-261011090000 to finish' },
+    { id: 'q-next', status: 'queued', title: 'Next step', waits_for: 'unit-worker to finish' },
     { id: 'q-id8', status: 'queued', title: 'By id', waits_for: `session ${SID_UNIT.slice(0, 8)}` },
   ]
   /** The surfaces the session draws on, as $.session.surfaces answers them now: none at first. */
@@ -834,6 +850,24 @@ describe('retire-due', () => {
     expect(noticeToasts(world).length).toBe(1)
     await poll(world, 60, 60)
     expect(noticeToasts(world).length).toBe(2)
+  })
+
+  test('twelve hours without a prompt: the next one carries the line once; prompts within the hour, notifications included, carry none; after it, once more', { options: { ...OPTIONS, pollSeconds: 600 } }, async ($, on) => {
+    const world = mockWorld(on)
+    storeOf(on)
+    echoPrompt(on)
+    seed(world, { entries: [], queue: [{ id: 'q-done', status: 'done', title: 'Done before' }] })
+    await start($)
+    const due = (sent: { context?: readonly unknown[] }) => noticeLines(sent).filter(one => one.includes(' retire-due: ')).length
+    const notified = () => $.prompt.submit({ text: 'notification', wait: false, origin: { kind: 'task-notification' } } as never) as Promise<{ context?: readonly unknown[] }>
+    await poll(world, 12 * 3600 + 1200, 600)
+    expect(noticeToasts(world).filter(text => text.startsWith('Housekeeping due')).length).toBeGreaterThan(10)
+    expect(due(await userPrompt($))).toBe(1)
+    expect(due(await notified())).toBe(0)
+    await poll(world, 600, 600)
+    expect(due(await notified())).toBe(0)
+    await poll(world, 3600, 600)
+    expect([due(await notified()), due(await userPrompt($))]).toEqual([1, 0])
   })
 
   test('nothing to retire and a clean queue: nothing told', { options: { ...OPTIONS, pollSeconds: 60 } }, async ($, on) => {
@@ -1453,6 +1487,17 @@ describe('notices.ts: the caps', () => {
     expect(pendingWith(over, [line(36)])).toEqual([...lines(1, 29), moreLine(7)])
     expect(moreLine(1)).toBe(`${NOTICE_PREFIX} more: 1 further notice not shown; run list_sessions and audit_state`)
     expect(pendingWith(lines(1, 29), [line(30), line(31)])).toEqual([...lines(1, 29), moreLine(2)])
+  })
+
+  test('pendingWith: an identical line waits once; of repo-state, whose text holds an age, the newest; a changed line of another kind is added', () => {
+    const line = (kind: string, text: string) => `${NOTICE_PREFIX} ${kind}: ${text}`
+    let waiting: string[] = []
+    for (let hour = 0; hour < 12; hour++) waiting = pendingWith(waiting, [line('retire-due', '1 kept'), line('repo-state', `${hour}h old`)])
+    expect(waiting).toEqual([line('retire-due', '1 kept'), line('repo-state', '11h old')])
+    expect(pendingWith(waiting, [line('retire-due', '2 kept')])).toEqual([...waiting, line('retire-due', '2 kept')])
+    // Under a full list a line already there is not counted as left out.
+    const full = Array.from({ length: 30 }, (_, at) => line('stall', String(at)))
+    expect(pendingWith(full, [line('stall', '3')])).toEqual(full)
   })
 
   test('orphanGroupNotice and moreToastText: up to 10 pids listed, the count in the trace fields; singular and plural', () => {

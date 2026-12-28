@@ -248,14 +248,15 @@ const COUNT_ORDER: readonly SessionRowStatus[] = ['alive', 'dead', 'unreported',
 /**
  * list_sessions' answer: a count line, then one line per row of the panel's row builder, the registry entries with
  * their fields and the orphans (live headless claude processes no entry claims, licence probes left out) with their
- * process facts. `nowSec` is the probe's time.
+ * process facts. `nowSec` is the probe's time; `agents` the in-session agents' lines (agentRowText), first.
  */
-export function listSessionsText(rows: readonly SessionRow[], entries: readonly SessionEntry[], facts: ProcFacts, nowSec: number, includeFinished: boolean): string {
+export function listSessionsText(rows: readonly SessionRow[], entries: readonly SessionEntry[], facts: ProcFacts, nowSec: number, includeFinished: boolean, agents: readonly string[] = []): string {
   const counts = COUNT_ORDER.map(status => [status, rows.filter(row => row.status === status).length] as const).filter(([, n]) => n > 0)
   const summary = counts.length === 0 ? 'no rows' : counts.map(([status, n]) => `${n} ${status === 'orphan' ? 'orphan' : statusLabel(status)}`).join(', ')
   const shown = includeFinished ? rows : rows.filter(row => !FINISHED.includes(row.status))
   const hidden = rows.length - shown.length
   const lines = [`${rows.length} session row${rows.length === 1 ? '' : 's'}: ${summary}.${hidden > 0 ? ` ${hidden} finished row${hidden === 1 ? '' : 's'} left out (include_finished false).` : ''}`]
+  lines.push(...agents.map(agent => `- ${agent}`))
   const owners = rowEntries(rows, entries, facts)
   const clock = { nowSec, probedSec: nowSec }
   shown.slice(0, MAX_ROWS).forEach(row => {
@@ -592,6 +593,8 @@ export function panelSnapshotText(input: {
   snap: SessionSnapshot | null
   queue: readonly QueuedTask[] | null
   points: readonly PresentedPoint[] | null
+  /** The in-session agents' lines (agentRowText). */
+  agents?: readonly string[]
   selectedPoint: string | null
   /** The project whose queue group is open in the panel; null or absent: every group collapsed. */
   expandedGroup?: string | null
@@ -619,6 +622,7 @@ export function panelSnapshotText(input: {
   out.push('SESSIONS')
   if (snap.error !== undefined) out.push(wrapText(`! session-control: ${oneLine(snap.error, 400)}`, width)[0] ?? '')
   out.push(`  ${formatHeader(width - 2, widths)}`)
+  out.push(...(input.agents ?? []).map(agent => `  ${agent}`))
   if (rows.length === 0) out.push('No workers in the registry.')
   // The entries of the rows by session id; a row without one is matched in the registry's order, as the probe's facts would match it (none are read here).
   const owners = input.full?.entries == null ? [] : rowEntries(rows, input.full.entries, { claude: [], pidComm: new Map(), pidProof: new Map(), transcriptMtime: new Map() })

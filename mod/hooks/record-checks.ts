@@ -103,6 +103,12 @@ export function isGitChange(sub: string, rest: readonly string[]): boolean {
   return CHANGING.has(sub)
 }
 
+/**
+ * Whether a directory is the one the live probes of the sign-off guard name: `no-such-repo` under a system temp directory,
+ * which does not exist, so a git command there changes nothing. No other temp directory counts: a clone there can push.
+ */
+const isGuardProbe = (dir: string, places: CheckPlaces) => dir.endsWith('/no-such-repo') && places.temps.some(temp => temp !== '' && isUnder(dir, foldPath(temp), places.isWindows))
+
 /** Rules file, hard rule 1 and What you are allowed to do directly: a project is changed by a worker. */
 export function directWork(seen: readonly Seen[], places: CheckPlaces): string[] {
   const own = [places.orch, places.configDir, ...places.temps].filter(dir => dir !== '')
@@ -114,7 +120,7 @@ export function directWork(seen: readonly Seen[], places: CheckPlaces): string[]
       if (run.name !== 'git' && run.name !== 'git.exe') return []
       const { dirs, sub, rest } = gitCall(run.args)
       const dir = dirAfter([...run.dirs, ...dirs], places)
-      return dir === undefined || !isGitChange(sub, rest) || isUnder(dir, foldPath(places.orch), places.isWindows) ? [] : [`git ${sub} in ${dir}`]
+      return dir === undefined || !isGitChange(sub, rest) || isUnder(dir, foldPath(places.orch), places.isWindows) || isGuardProbe(dir, places) ? [] : [`git ${sub} in ${dir}`]
     })
     return hits.length === 0 ? [] : [[...new Set(hits)].join('; ')]
   })

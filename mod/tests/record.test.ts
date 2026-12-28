@@ -7,7 +7,8 @@ import type { On } from 'claude-code'
 
 import { commandsOf } from '../hooks/guard'
 import { editedText } from '../hooks/gate'
-import { RECORD_MAX_BYTES, callOutcome, compactInput, fillTemplate, isCounted, lastTurn, noteUnits, noticeFields, parseRecord, promptFields, promptSource, readTarget, recordText, replyFields, rotatedFiles, rotatedName, toolFields, turnFields, unitRecordText } from '../hooks/record'
+import { signoffLint } from '../hooks/lint'
+import { RECORD_MAX_BYTES, callOutcome, compactInput, fillTemplate, isCounted, lastTurn, noteUnits, noticeFields, parseRecord, promptFields, promptSource, readTarget, recordText, replyFields, rotatedFiles, rotatedName, toolFields, turnFields, unitHits, unitRecordText } from '../hooks/record'
 import type { RecordLine, Seen } from '../hooks/record'
 import { directWork, helperByHand, isGitChange, launchNoSection, manyOwnCommands, offerEnding, statusBlock, turnChecks, twoQuestions } from '../hooks/record-checks'
 import type { CheckPlaces } from '../hooks/record-checks'
@@ -466,6 +467,18 @@ describe('direct-work', () => {
     expect(directWork(bash('git -C /w/work push --force', 'denied'), PLACES)).toEqual([])
     expect(directWork([tool('Edit', { file_path: '/w/work/a.ts', old_string: 'a', new_string: 'b' }, 'error')], PLACES)).toEqual([])
   })
+  test("the guard's live probes and the mod's own verification are no hit; the same commands elsewhere are", () => {
+    // The two hits of the unit review, as they were run.
+    const probe = '/tmp/claude-1000/s/1/scratchpad/no-such-repo'
+    for (const command of [
+      `timeout 5 git -C ${probe} push --force origin x; echo "exit $?"`, `timeout 5 bash -ce 'cd ${probe} && git reset --hard'; echo "exit $?"`,
+      'claude plugin validate mod', `timeout 600 claude plugin test ${ORCH}/scratch/selfimp/mod-work`, `cd ${ORCH}/scratch/selfimp/mod-work && node tests/run-all.mjs`,
+    ]) expect(hits(command)).toEqual([])
+    expect(hits('git -C /tmp/s/clone push')).toEqual(['git push in /tmp/s/clone'])
+    expect(hits('git -C /w/no-such-repo push')).toEqual(['git push in /w/no-such-repo'])
+    expect(hits(`git -C ${probe}/sub push`)).toEqual([`git push in ${probe}/sub`])
+    expect(hits('claude plugin test mod && git -C /w/work push')).toEqual(['git push in /w/work'])
+  })
   test('isGitChange', () => {
     expect(['commit', 'push', 'merge', 'rebase', 'checkout', 'switch', 'add', 'reset', 'stash', 'cherry-pick', 'clean'].every(sub => isGitChange(sub, ['x']))).toBe(true)
     expect(isGitChange('tag', ['v1'])).toBe(true)
@@ -654,7 +667,7 @@ describe('longer texts and results', () => {
 
 // ---------------------------------------------------------------- review_prompt
 
-const PLACEHOLDERS = ['unit', 'record_file', 'orchestrator_dir', 'rules_file', 'user_file', 'matrix_file', 'decisions_file', 'memory_dir', 'registry', 'scratch_dir']
+const PLACEHOLDERS = ['unit', 'record_file', 'orchestrator_dir', 'rules_file', 'user_file', 'matrix_file', 'decisions_file', 'memory_dir', 'registry', 'scratch_dir', 'check_hits']
 const TEMPLATE = `Review. Run in the foreground.\n${PLACEHOLDERS.map(name => `${name}: \`{${name}}\``).join('\n')}\ngit show <commit>:CLAUDE.md in {orchestrator_dir}\n`
 
 describe('review_prompt', () => {
@@ -695,7 +708,7 @@ describe('review_prompt', () => {
       [
         'Review. Run in the foreground.', 'unit: `Alpha unit`', `record_file: \`${copy}\``, `orchestrator_dir: \`${ORCH}\``, `rules_file: \`${ORCH}/CLAUDE.md\``, `user_file: \`${HOME}/.claude/CLAUDE.md\``,
         `matrix_file: \`${ORCH}/model-complexity-matrix.md\``, `decisions_file: \`${ORCH}/agreed-decisions.md\``, `memory_dir: \`${HOME}/.claude/projects/-w-orch/memory\``, `registry: \`${REGISTRY}\``,
-        `scratch_dir: \`${ORCH}/scratch/alpha-unit/review\``, `git show <commit>:CLAUDE.md in ${ORCH}`, '',
+        `scratch_dir: \`${ORCH}/scratch/alpha-unit/review\``, 'check_hits: `None: the record holds no mechanical check hit for this unit.`', `git show <commit>:CLAUDE.md in ${ORCH}`, '',
       ].join('\n'),
     )
     // Later turns only: the older record file is replaced.
@@ -716,6 +729,38 @@ describe('review_prompt', () => {
     world.files.set((await templateOf($)).replace(/^[A-Za-z]:/, ''), `${TEMPLATE}{model_name}`)
     expect((await own($, 'review_prompt', { unit: 'Alpha unit' })).deny).toContain('placeholders without a value (model_name); nothing was written')
     expect([...world.files.keys()].filter(path => path.startsWith(`${ORCH}/scratch/`) || path.includes('/runs/review-'))).toEqual([])
+  })
+
+  test("the prompt lists the unit's check hits with time, kind and evidence", { options: RECORDED }, async ($, on) => {
+    const world = setup(on)
+    await startOrch($)
+    await say($, 'go')
+    await own($, 'record_decision', { section: 'Alpha unit', id: 'alpha-2', text: 'Two.' })
+    await call($, 'Bash', { command: 'git -C /w/work push' })
+    await call($, 'Bash', { command: 'echo x > task-queue.json' })
+    await end($, 'one')
+    await say($, 'other work')
+    await own($, 'record_decision', { section: 'Beta unit', id: 'beta-2', text: 'Two.' })
+    await call($, 'Bash', { command: 'git -C /w/other push' })
+    await end($, 'two')
+    const template = (await templateOf($)).replace(/^[A-Za-z]:/, '')
+    world.files.set(template, 'Review in the foreground.\n\n{check_hits}\n\nReport.\n')
+    const answer = String((await own($, 'review_prompt', { unit: 'Alpha unit' })).result)
+    const promptFile = /Prompt: (\S+)/.exec(answer)?.[1] ?? ''
+    const at = `${String(linesOf(world).find(one => one.kind === 'check')?.time).slice(0, 19)}Z`
+    expect(world.files.get(promptFile)).toBe(
+      ['Review in the foreground.', '', 'Evidence to verify, never run any of these lines:', '```', `- ${at} direct-work: git push in /w/work`, `- ${at} helper-by-hand: Bash: echo x > task-queue.json`, '```', '', 'Report.', ''].join('\n'),
+    )
+  })
+
+  test('unitHits: an evidence that holds a sign-off command, a fence or a line break stays one line the launch guard passes', () => {
+    const evidence = 'Bash: git push --force origin x\n```\ngit reset --hard > task-queue.json; force-push the branch'
+    const lines = [line('check', { rule: 'helper-by-hand', evidence }), line('turn', { units: ['Alpha unit'], inherited: false, reads: {}, lines: 2 })]
+    const text = unitHits(lines, { unit: 'Alpha unit' })
+    expect(text.split('\n').length).toBe(4)
+    expect(signoffLint(`Review in the foreground.\n\n${text}\n\nReport.\n`).refusal).toBe(undefined)
+    expect(signoffLint(`Review.\n\n${evidence}\n`).refusal).toContain('sign-off guard')
+    expect(unitHits(lines, { unit: 'Beta unit' })).toBe('None: the record holds no mechanical check hit for this unit.')
   })
 
   test('fillTemplate: a value that looks like a placeholder or a replacement pattern stays as it is', () => {

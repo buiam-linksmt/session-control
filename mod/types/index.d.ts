@@ -83,6 +83,12 @@ export type SessionSnapshot = {
   error?: string
 }
 
+/** What an in-session agent used, as its tool result or its task notification gives it; a figure not given is absent. */
+export type AgentUsage = { tokens?: number; toolUses?: number; durationMs?: number }
+
+/** An in-session agent (agents.ts): `gone` once the turn that received its result has ended; the panel then leaves it out. */
+export type AgentRow = { id: string; name?: string; description: string; state: 'running' | 'returned' | 'gone'; usage?: AgentUsage }
+
 /**
  * One step of a section's expand or collapse animation (desktopAnimation): the section, the frame drawn (`step` of
  * `steps`, 0 the three even boxes and `steps` the page, neither drawn as a step) and the way it runs (1 expanding, -1
@@ -107,6 +113,8 @@ declare module 'claude-code' {
        * `desktopText` drawn on the desktop, `text` everywhere else; null when they match or nothing could be compared.
        */
       drift: { text: string; desktopText: string } | null
+      /** The agents the orchestrator's main loop started in this session (agents.ts), oldest first. */
+      agents: AgentRow[]
       /** The watched worker's recent readable transcript lines, with the session id they were read for; null before a watch. */
       watch: { sid: string; title: string; lines: string[] } | null
       /** The box shown in the compact (inline) panel. */

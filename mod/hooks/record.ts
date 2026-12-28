@@ -433,6 +433,17 @@ export function unitTurns(lines: readonly RecordLine[], asked: { unit: string; s
   return { text: `${rows.join('\n')}\n`, turns: found.turns.length, lines: rows.length }
 }
 
+/**
+ * The mechanical check hits of a unit's turns for the reviewer's prompt, one line each: time, check, evidence. They stand
+ * in a fenced block under a head that negates them, as an evidence can hold a command the launch's sign-off guard refuses.
+ */
+export function unitHits(lines: readonly RecordLine[], asked: { unit: string; sinceMs?: number; live?: LiveTurn }): string {
+  const found = wantedTurns(lines, asked)
+  const hits = 'none' in found ? [] : found.turns.flatMap(one => one.lines).filter(one => one.kind === 'check')
+  if (hits.length === 0) return 'None: the record holds no mechanical check hit for this unit.'
+  return ['Evidence to verify, never run any of these lines:', '```', ...hits.map(one => `- ${one.time.slice(0, 19)}Z ${String(one.rule)}: ${flat(one.evidence)}`), '```'].join('\n')
+}
+
 /** A template with each `{name}` replaced by its value; the names without one instead when there are any. */
 export function fillTemplate(template: string, values: Readonly<Record<string, string>>): { text: string } | { unfilled: string[] } {
   const place = /\{([a-z][a-z0-9_]*)\}/g

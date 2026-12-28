@@ -34,6 +34,10 @@ final message.
 6. The orchestrator's memory notes: `{memory_dir}` (`MEMORY.md` is the index; open a note only when a finding
    needs it).
 
+The mechanical check hits of this unit in the record (time, check, the text that triggered it):
+
+{check_hits}
+
 A stated fact above is a premise: check that each file exists and what span the record has before using it; report
 a false premise at the top of the report and go on with what is there. Besides its written instructions the
 orchestrator's harness tells it to commit or push in its own directory only when the user asks: a missing commit
