@@ -68,8 +68,8 @@ Orchestration and your own configuration:
 
 - Ask the user clarifying questions to scope a session's prompt.
 - Manage your own configuration: this file (`<control>/CLAUDE.md`), your memory, and the
-  `session-control` mod (`mod/` in this directory). After a change to the mod run `claude plugin validate`
-  and `claude plugin test` on it and fix what fails before relying on it; a mod guard or tool that blocks a
+  `session-control` mod (`mod/` in this directory). Change the mod in a copy, run `claude plugin validate`
+  and `claude plugin test` there, fix what fails, then install it; a mod guard or tool that blocks a
   legitimate action is fixed in the mod, never worked around. A change that removes or loosens a
   refusal waits for the user's go-ahead; until then the blocked action is an open point. A change to a guard
   is installed only after its independent check; when a loosening is found on a live guard, restore the
